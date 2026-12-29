@@ -27,6 +27,8 @@ pub enum VortexError {
     HttpStatus(u16),
     #[error("invalid range response: {0}")]
     InvalidRange(String),
+    #[error("duplicate download: {0}")]
+    Duplicate(String),
     #[error("redirect rejected: {0}")]
     Redirect(String),
     #[error("credential storage error: {0}")]
@@ -50,6 +52,7 @@ impl VortexError {
             Self::InvalidState(_) => "invalid_state",
             Self::Network(_) | Self::HttpStatus(_) | Self::InvalidRange(_) => "network",
             Self::Redirect(_) => "redirect",
+            Self::Duplicate(_) => "duplicate",
             Self::Credentials(_) => "credentials",
             Self::Io(_) => "io",
             Self::Serialization(_) | Self::System(_) => "internal",

@@ -21,6 +21,7 @@ The Rust backend owns networking, downloads, scheduling, persistence and file op
 | `security` | URL and redirect policy, redaction, credential encryption |
 | `config` | Application paths and persisted settings |
 | `events` | Event names and sinks |
+| `browser` | Local API for browser extensions |
 | `utils` | Error type and time helpers |
 
 ## Transfers
@@ -63,11 +64,24 @@ A background task in `DownloadManager` runs every second and whenever a transfer
 - **Speed limit.** All connections share one token bucket. Incoming data is admitted in small slices so the limit holds from the start.
 - **Traffic.** Every received byte is counted and saved per UTC day in `traffic_daily`. VORTEX does not upload, so upload traffic stays at zero.
 
+## Advanced features
+
+- **Batch and lists.** Several links can be added at once. The download list exports to JSON and imports from JSON or a text file with one link per line. Credentials are never exported.
+- **Authentication.** Basic and bearer credentials, and cookies from a browser extension, are encrypted per download and deleted when it completes or is cancelled.
+- **Duplicates.** Adding a link already in the list asks, skips or allows it, depending on the setting.
+- **File types.** A missing extension is filled in from the Content-Type, and the content signature is recorded when a download finishes.
+- **Locations.** Each category can have its own folder. Temporary files can live in a separate folder; if that folder is on another filesystem, the finished file is copied next to the destination and then renamed into place.
+- **Checksums.** Completed files can be re-verified against a SHA-256 value.
+- **Notifications.** Desktop notifications report finished and failed downloads.
+- **Browser integration.** See [browser-integration.md](browser-integration.md).
+
+Clipboard monitoring is intentionally not implemented.
+
 ## Persistence
 
 SQLite runs in WAL mode with foreign keys enabled. Migrations in `src-tauri/src/database/migrations` are embedded at compile time and applied on startup.
 
-Tables: `downloads`, `download_segments`, `download_categories`, `download_history`, `application_settings`, `scheduled_downloads`, `download_queue` and `traffic_daily`.
+Tables: `downloads`, `download_segments`, `download_categories`, `download_history`, `application_settings`, `scheduled_downloads`, `download_queue`, `traffic_daily` and `download_credentials`.
 
 - Creating a download inserts its segments, queue entry and history entry in one transaction.
 - Status changes and their history entries are written in one transaction.

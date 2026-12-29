@@ -25,10 +25,18 @@ use vortex_lib::utils::time::now_ms;
 struct Recorder {
     changes: AtomicUsize,
     progress: Mutex<Vec<DownloadProgress>>,
+    notifications: Mutex<Vec<String>>,
+    browser: AtomicUsize,
 }
 
 impl EventSink for Recorder {
     fn telemetry(&self, _: &Telemetry) {}
+    fn notify(&self, title: &str, _: &str) {
+        self.notifications.lock().unwrap().push(title.into());
+    }
+    fn browser_request(&self) {
+        self.browser.fetch_add(1, Ordering::SeqCst);
+    }
     fn state_changed(&self, _: ChangeScope) {
         self.changes.fetch_add(1, Ordering::SeqCst);
     }
@@ -468,7 +476,14 @@ async fn custom_names_are_sanitized_and_unique() {
         ..Default::default()
     };
     let a = f.manager.add_download(input.clone()).await.unwrap();
-    let b = f.manager.add_download(input).await.unwrap();
+    let b = f
+        .manager
+        .add_download(AddDownload {
+            allow_duplicate: true,
+            ..input
+        })
+        .await
+        .unwrap();
     assert_eq!(a.filename, "evil.bin");
     assert_eq!(b.filename, "evil (1).bin");
     f.wait_for(&a.id, DownloadStatus::Completed).await;
@@ -1180,4 +1195,430 @@ async fn interrupted_download_keeps_its_place_after_restart() {
     f.wait_for(&a, DownloadStatus::Downloading).await;
     assert_eq!(f.get(&b).await.status, DownloadStatus::Queued);
     f.manager.shutdown().await;
+}
+
+// ---- Advanced features ---------------------------------------------------
+
+use vortex_lib::config::settings::DuplicatePolicy;
+use vortex_lib::network::auth::HttpAuth;
+
+#[tokio::test]
+async fn duplicate_detection_follows_policy() {
+    let server = TestServer::start().await;
+    let url = server.add("/dup.bin", Resource::new(100));
+    let f = Fixture::new().await;
+    let id = f.add(&url).await;
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert_eq!(
+        f.manager
+            .inspect_url(&url)
+            .await
+            .unwrap()
+            .duplicate_of
+            .as_deref(),
+        Some("dup.bin")
+    );
+    let again = || AddDownload {
+        url: url.clone(),
+        ..Default::default()
+    };
+    assert_eq!(
+        f.manager.add_download(again()).await.unwrap_err().code(),
+        "duplicate"
+    );
+    f.configure(|s| s.duplicate_policy = DuplicatePolicy::Skip)
+        .await;
+    assert!(
+        f.manager
+            .add_download(AddDownload {
+                allow_duplicate: true,
+                ..again()
+            })
+            .await
+            .is_err()
+    );
+    f.configure(|s| s.duplicate_policy = DuplicatePolicy::Allow)
+        .await;
+    assert_eq!(
+        f.manager.add_download(again()).await.unwrap().filename,
+        "dup (1).bin"
+    );
+}
+
+#[tokio::test]
+async fn http_auth_is_used_and_stored_encrypted() {
+    let server = TestServer::start().await;
+    let res = Resource {
+        require_auth: Some("Basic dXNlcjpwYXNz".into()),
+        ..slow(4 * MIB)
+    };
+    let body = res.body.clone();
+    let url = server.add("/auth.bin", res);
+    let f = Fixture::new().await;
+    assert!(f.manager.inspect_url(&url).await.is_err());
+    let auth = HttpAuth::Basic {
+        username: "user".into(),
+        password: "pass".into(),
+    };
+    f.manager
+        .inspect_authenticated(&url, Some(auth.clone()))
+        .await
+        .unwrap();
+    let view = f
+        .manager
+        .add_download(AddDownload {
+            url,
+            auth: Some(auth),
+            connections: Some(4),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sealed = f
+        .manager
+        .repository()
+        .credentials(&view.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!sealed.contains("dXNlcjpwYXNz"));
+    assert!(
+        !f.get(&view.id)
+            .await
+            .request_headers
+            .contains("authorization")
+    );
+    server.update("/auth.bin", |r| r.chunk_delay = Duration::ZERO);
+    f.wait_progress(&view.id, 64 * 1024).await;
+    f.manager.pause_download(&view.id).await.unwrap();
+    f.manager.resume_download(&view.id).await.unwrap();
+    f.wait_for(&view.id, DownloadStatus::Completed).await;
+    assert_eq!(
+        std::fs::read(f.downloads().join("auth.bin")).unwrap(),
+        *body
+    );
+    assert!(
+        f.manager
+            .repository()
+            .credentials(&view.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn custom_user_agent_and_temp_dir() {
+    let server = TestServer::start().await;
+    let url = server.add("/ua.bin", slow(4 * MIB));
+    let f = Fixture::new().await;
+    let tmp = f.dir.path().join("tmp");
+    std::fs::create_dir(&tmp).unwrap();
+    let tmp = tmp.canonicalize().unwrap();
+    f.configure(|s| {
+        s.user_agent = "CustomAgent/1.0".into();
+        s.temp_dir = tmp.to_string_lossy().into_owned();
+    })
+    .await;
+    let id = add_with(&f, &url, 4).await;
+    f.wait_progress(&id, 64 * 1024).await;
+    assert!(temp_path(&tmp, &id).unwrap().exists());
+    assert!(!f.temp(&id).exists());
+    server.update("/ua.bin", |r| r.chunk_delay = Duration::ZERO);
+    f.manager.pause_download(&id).await.unwrap();
+    f.manager.resume_download(&id).await.unwrap();
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert!(f.downloads().join("ua.bin").exists());
+    assert!(!temp_path(&tmp, &id).unwrap().exists());
+    assert!(
+        server
+            .requests()
+            .iter()
+            .all(|r| r.headers["user-agent"] == "CustomAgent/1.0")
+    );
+}
+
+#[tokio::test]
+async fn detects_file_type_and_uses_category_folder() {
+    let server = TestServer::start().await;
+    let pdf = Resource {
+        body: Arc::new(b"%PDF-1.4 test".to_vec()),
+        ..Resource::new(1)
+    };
+    let url = server.add("/report", pdf);
+    let f = Fixture::new().await;
+    let id = f.add(&url).await;
+    let d = f.wait_for(&id, DownloadStatus::Completed).await;
+    assert_eq!(d.detected_type.as_deref(), Some("pdf"));
+    assert_eq!(d.filename, "report.pdf");
+    assert_eq!(d.category_id.as_deref(), Some("documents"));
+
+    let docs = f.dir.path().join("docs");
+    std::fs::create_dir(&docs).unwrap();
+    f.manager
+        .set_category_folder("documents", Some(docs.to_string_lossy().into_owned()))
+        .await
+        .unwrap();
+    let url2 = server.add(
+        "/other",
+        Resource {
+            content_type: "application/pdf".into(),
+            ..Resource::new(10)
+        },
+    );
+    let plan = f.manager.inspect_url(&url2).await.unwrap();
+    assert_eq!(plan.filename, "other.pdf");
+    assert_eq!(PathBuf::from(&plan.save_dir), docs.canonicalize().unwrap());
+    f.configure(|s| s.category_folders = false).await;
+    let plan = f.manager.inspect_url(&url2).await.unwrap();
+    assert_eq!(PathBuf::from(&plan.save_dir), f.downloads());
+}
+
+#[tokio::test]
+async fn batch_import_and_export() {
+    let server = TestServer::start().await;
+    let a = server.add("/ba.bin", Resource::new(100));
+    let b = server.add("/bb.bin", Resource::new(200));
+    let f = Fixture::new().await;
+    let urls = vortex_lib::engine::manager::parse_url_list(&format!(
+        "{a}\n\n# comment\n{b}\n{a}\nfile:///etc/passwd\n"
+    ));
+    assert_eq!(urls.len(), 3);
+    let r = f.manager.add_batch(urls, None).await.unwrap();
+    assert_eq!((r.added, r.failed.len()), (2, 1));
+    for d in f.manager.list_downloads(DownloadFilter::All).await.unwrap() {
+        f.wait_for(&d.id, DownloadStatus::Completed).await;
+    }
+    let list = f.dir.path().join("list.json");
+    assert_eq!(f.manager.export_list(list.clone()).await.unwrap(), 2);
+    assert_eq!(
+        f.manager.import_list(list.clone()).await.unwrap().skipped,
+        2
+    );
+    assert_eq!(f.manager.clear_finished().await.unwrap(), 2);
+    assert_eq!(f.manager.import_list(list).await.unwrap().added, 2);
+}
+
+#[tokio::test]
+async fn bulk_actions_history_and_checksum() {
+    let server = TestServer::start().await;
+    let f = Fixture::new().await;
+    f.configure(|s| s.max_retries = 0).await;
+    let bad = server.add(
+        "/bulk-bad.bin",
+        Resource {
+            fail_gets: 1,
+            ..Resource::new(100)
+        },
+    );
+    let id = f.add(&bad).await;
+    f.wait_for(&id, DownloadStatus::Failed).await;
+    assert_eq!(f.manager.retry_failed().await.unwrap(), 1);
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert_eq!(
+        f.manager.verify_checksum(&id, None).await.unwrap().matches,
+        Some(true)
+    );
+    assert_eq!(
+        f.manager
+            .verify_checksum(&id, Some("0".repeat(64)))
+            .await
+            .unwrap()
+            .matches,
+        Some(false)
+    );
+
+    let s = f.add(&server.add("/bulk-slow.bin", slow(4 * MIB))).await;
+    f.wait_progress(&s, 16 * 1024).await;
+    assert!(f.manager.remove_download(&s).await.is_err());
+    assert_eq!(f.manager.pause_all().await.unwrap(), 1);
+    assert_eq!(f.manager.resume_all().await.unwrap(), 1);
+    f.manager.pause_download(&s).await.unwrap();
+    f.manager.remove_download(&s).await.unwrap();
+    assert!(!f.temp(&s).exists());
+
+    assert!(!f.manager.history().await.unwrap().is_empty());
+    f.manager.clear_history().await.unwrap();
+    assert!(f.manager.history().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn notifications_and_auto_resume_settings() {
+    let server = TestServer::start().await;
+    let mut f = Fixture::new().await;
+    let id = f.add(&server.add("/n1.bin", Resource::new(10))).await;
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert_eq!(
+        f.events.notifications.lock().unwrap().as_slice(),
+        ["Download complete"]
+    );
+    f.configure(|s| {
+        s.notifications = false;
+        s.auto_resume = false;
+    })
+    .await;
+    let id2 = f.add(&server.add("/n2.bin", Resource::new(10))).await;
+    f.wait_for(&id2, DownloadStatus::Completed).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(f.events.notifications.lock().unwrap().len(), 1);
+
+    let s = f.add(&server.add("/n3.bin", slow(4 * MIB))).await;
+    f.wait_progress(&s, 16 * 1024).await;
+    f.manager.shutdown().await;
+    f.manager = start(f.dir.path(), f.events.clone()).await;
+    assert_eq!(f.get(&s).await.status, DownloadStatus::Paused);
+}
+
+async fn bridge_call(
+    port: u16,
+    method: &str,
+    path: &str,
+    origin: &str,
+    token: &str,
+    host: &str,
+    body: &str,
+) -> (u16, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host}\r\nOrigin: {origin}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    let status = out.split(' ').nth(1).unwrap().parse().unwrap();
+    (
+        status,
+        out.split("\r\n\r\n").nth(1).unwrap_or_default().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn browser_bridge_is_authenticated_and_confirmed() {
+    let server = TestServer::start().await;
+    let url = server.add("/ext.bin", Resource::new(100));
+    let f = Fixture::new().await;
+    assert!(!f.manager.browser_status().await.running);
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    f.configure(|s| {
+        s.browser_integration = true;
+        s.browser_port = port;
+    })
+    .await;
+    assert!(f.manager.browser_status().await.running);
+    let token = f.manager.browser_token().await.unwrap();
+    let host = format!("127.0.0.1:{port}");
+    let ext = "chrome-extension://abcdefgh";
+    let body =
+        format!(r#"{{"url":"{url}","referer":"https://example.com/page","cookies":"sid=1"}}"#);
+
+    assert_eq!(
+        bridge_call(port, "POST", "/v1/status", ext, &token, &host, "")
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        bridge_call(port, "POST", "/v1/status", ext, "wrong", &host, "")
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        bridge_call(
+            port,
+            "POST",
+            "/v1/downloads",
+            "https://evil.test",
+            &token,
+            &host,
+            &body
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        bridge_call(
+            port,
+            "POST",
+            "/v1/downloads",
+            ext,
+            &token,
+            "evil.test",
+            &body
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        bridge_call(
+            port,
+            "POST",
+            "/v1/downloads",
+            ext,
+            &token,
+            &host,
+            r#"{"url":"file:///etc/passwd"}"#
+        )
+        .await
+        .0,
+        400
+    );
+
+    assert_eq!(
+        bridge_call(port, "POST", "/v1/downloads", ext, &token, &host, &body)
+            .await
+            .0,
+        202
+    );
+    assert_eq!(f.events.browser.load(Ordering::SeqCst), 1);
+    let pending = f.manager.pending_browser_requests();
+    assert!(pending[0].has_cookies);
+    assert_eq!(f.manager.repository().counts().await.unwrap().total, 0);
+    f.manager
+        .resolve_browser_request(&pending[0].id, true)
+        .await
+        .unwrap();
+    let d = f
+        .manager
+        .list_downloads(DownloadFilter::All)
+        .await
+        .unwrap()
+        .remove(0);
+    f.wait_for(&d.id, DownloadStatus::Completed).await;
+    let get = &server.gets()[0];
+    assert_eq!(get.headers["cookie"], "sid=1");
+    assert_eq!(get.headers["referer"], "https://example.com/page");
+
+    let new_token = f.manager.rotate_browser_token().await.unwrap();
+    assert_eq!(
+        bridge_call(port, "POST", "/v1/status", ext, &token, &host, "")
+            .await
+            .0,
+        401
+    );
+    f.configure(|s| s.browser_auto_accept = true).await;
+    let other = server.add("/ext2.bin", Resource::new(10));
+    let (status, _) = bridge_call(
+        port,
+        "POST",
+        "/v1/downloads",
+        "moz-extension://abc-123",
+        &new_token,
+        &host,
+        &format!(r#"{{"url":"{other}"}}"#),
+    )
+    .await;
+    assert_eq!(status, 201);
+    f.configure(|s| s.browser_integration = false).await;
+    assert!(!f.manager.browser_status().await.running);
 }

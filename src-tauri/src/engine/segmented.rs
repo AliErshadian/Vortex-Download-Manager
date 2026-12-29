@@ -44,8 +44,8 @@ fn validator(remote: &RemoteMetadata) -> Option<String> {
         .or_else(|| remote.last_modified.clone())
 }
 
-fn range_headers(start: u64, end: u64, validator: &str) -> Result<HeaderMap> {
-    let mut headers = HeaderMap::new();
+fn range_headers(base: &HeaderMap, start: u64, end: u64, validator: &str) -> Result<HeaderMap> {
+    let mut headers = base.clone();
     headers.insert(
         header::ACCEPT_ENCODING,
         HeaderValue::from_static("identity"),
@@ -153,7 +153,7 @@ pub async fn run_segmented(
         slot = ctx.connections.acquire(&id) => slot?,
         signal = stopped(stop) => return Ok(SegmentedStart::Done(outcome_of(signal))),
     };
-    let headers = range_headers(first.pos, first.end - 1, &validator)?;
+    let headers = range_headers(&ctx.headers, first.pos, first.end - 1, &validator)?;
     let response = tokio::select! {
         r = ctx.http.send(Method::GET, url, &headers) => r?,
         signal = stopped(stop) => return Ok(SegmentedStart::Done(outcome_of(signal))),
@@ -189,7 +189,7 @@ pub async fn run_segmented(
         Some(pair) => pair,
         None => {
             blocking({
-                let (dir, id) = (dir.to_path_buf(), id.clone());
+                let (dir, id) = (super::downloader::temp_root(download), id.clone());
                 move || {
                     remove_temp_file(&dir, &id)?;
                     create_temp_file(&dir, &id)
@@ -422,7 +422,7 @@ async fn fetch_segment(
                 slot = shared.ctx.connections.acquire(&shared.id) => slot?,
                 _ = halted(halt) => return Ok(SegmentEnd::Halted),
             };
-            let headers = range_headers(start, end, &shared.validator)?;
+            let headers = range_headers(&shared.ctx.headers, start, end, &shared.validator)?;
             let response = tokio::select! {
                 r = shared.ctx.http.send(Method::GET, &shared.url, &headers) => r?,
                 _ = halted(halt) => return Ok(SegmentEnd::Halted),

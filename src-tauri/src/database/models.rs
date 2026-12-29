@@ -91,6 +91,8 @@ pub struct Download {
     pub completed_at: Option<i64>,
     pub auto_resume: bool,
     pub priority: i64,
+    pub temp_dir: Option<String>,
+    pub detected_type: Option<String>,
 }
 
 #[derive(Debug, Clone)]

@@ -30,7 +30,13 @@ export function ScheduleFields({ value, onChange }: { value: ScheduleDraft; onCh
     <div className="grid gap-3 sm:grid-cols-3">
       <label className="block space-y-1.5">
         <span className="label">Start</span>
-        <input className="input" type="datetime-local" required value={value.start} onChange={(e) => onChange({ ...value, start: e.target.value })} />
+        <input
+          className="input"
+          type="datetime-local"
+          required
+          value={value.start}
+          onChange={(e) => onChange({ ...value, start: e.target.value })}
+        />
       </label>
       <div className="space-y-1.5">
         <label className="flex cursor-pointer items-center gap-1.5">
@@ -46,14 +52,27 @@ export function ScheduleFields({ value, onChange }: { value: ScheduleDraft; onCh
           <span className="label">Stop at</span>
         </label>
         {value.stop ? (
-          <input className="input" type="datetime-local" aria-label="Stop time" required value={value.stop} onChange={(e) => onChange({ ...value, stop: e.target.value })} />
+          <input
+            className="input"
+            type="datetime-local"
+            aria-label="Stop time"
+            required
+            value={value.stop}
+            onChange={(e) => onChange({ ...value, stop: e.target.value })}
+          />
         ) : (
-          <p className="flex h-9 items-center rounded-lg border border-dashed border-line px-3 text-xs text-faint">Runs until finished</p>
+          <p className="flex h-9 items-center rounded-lg border border-dashed border-line px-3 text-xs text-faint">
+            Runs until finished
+          </p>
         )}
       </div>
       <label className="block space-y-1.5">
         <span className="label">Repeat</span>
-        <select className="input" value={value.recurrence} onChange={(e) => onChange({ ...value, recurrence: e.target.value as Recurrence })}>
+        <select
+          className="input"
+          value={value.recurrence}
+          onChange={(e) => onChange({ ...value, recurrence: e.target.value as Recurrence })}
+        >
           <option value="once">Once</option>
           <option value="daily">Daily</option>
           <option value="weekly">Weekly</option>

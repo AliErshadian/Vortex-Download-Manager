@@ -1,7 +1,24 @@
-import { ChevronDown, ChevronUp, Clock, Flag, ExternalLink, FolderOpen, Gauge, Network, Pause, Play, X } from "lucide-react";
+import { useState } from "react";
+import {
+  ChevronDown,
+  ChevronUp,
+  Clock,
+  Flag,
+  Info,
+  ShieldCheck,
+  Trash2,
+  ExternalLink,
+  FolderOpen,
+  Gauge,
+  Network,
+  Pause,
+  Play,
+  X,
+} from "lucide-react";
 import type { DownloadActions } from "@/hooks/useDownloadActions";
 import { formatBytes, formatDuration, formatSpeed } from "@/services/format";
 import type { Category, DownloadView, SegmentView } from "@/types";
+import { DownloadDetails } from "./DownloadDetails";
 import { FileIcon } from "./FileIcon";
 import { ProgressBar, StatusBadge } from "./ui";
 
@@ -12,6 +29,7 @@ interface Props {
 }
 
 export function DownloadCard({ download: d, category, actions }: Props) {
+  const [details, setDetails] = useState(false);
   const running = d.status === "downloading" || d.status === "connecting";
   const queued = d.status === "queued";
   const resumable = d.status === "paused" || d.status === "failed";
@@ -28,12 +46,24 @@ export function DownloadCard({ download: d, category, actions }: Props) {
               {d.filename}
             </h3>
             <StatusBadge status={d.status} />
+            {d.sha256Verified && (
+              <ShieldCheck className="size-3.5 shrink-0 text-success" aria-label="Checksum verified" />
+            )}
           </div>
           <p className="mt-0.5 truncate text-xs text-faint" title={d.url}>
             {d.url}
           </p>
         </div>
         <div className="flex shrink-0 items-center">
+          <button
+            className="icon-btn"
+            onClick={() => setDetails((v) => !v)}
+            title="Details"
+            aria-label="Details"
+            aria-expanded={details}
+          >
+            <Info className="size-4" />
+          </button>
           {resumable ? (
             <button
               className="icon-btn"
@@ -54,7 +84,13 @@ export function DownloadCard({ download: d, category, actions }: Props) {
               <Pause className="size-4" />
             </button>
           )}
-          <button className="icon-btn" disabled={finished} onClick={() => actions.cancel(d.id)} title="Cancel" aria-label="Cancel">
+          <button
+            className="icon-btn"
+            disabled={finished}
+            onClick={() => actions.cancel(d.id)}
+            title="Cancel"
+            aria-label="Cancel"
+          >
             <X className="size-4" />
           </button>
           <button
@@ -66,9 +102,24 @@ export function DownloadCard({ download: d, category, actions }: Props) {
           >
             <ExternalLink className="size-4" />
           </button>
-          <button className="icon-btn" onClick={() => actions.openFolder(d.id)} title="Open folder" aria-label="Open folder">
+          <button
+            className="icon-btn"
+            onClick={() => actions.openFolder(d.id)}
+            title="Open folder"
+            aria-label="Open folder"
+          >
             <FolderOpen className="size-4" />
           </button>
+          {!running && !queued && (
+            <button
+              className="icon-btn hover:text-danger"
+              onClick={() => actions.remove(d.id)}
+              title="Remove from list"
+              aria-label="Remove from list"
+            >
+              <Trash2 className="size-4" />
+            </button>
+          )}
         </div>
       </div>
 
@@ -115,24 +166,43 @@ export function DownloadCard({ download: d, category, actions }: Props) {
           </label>
           {queued && (
             <span className="ml-auto flex">
-              <button className="icon-btn size-6" onClick={() => actions.move(d.id, true)} title="Move up" aria-label="Move up">
+              <button
+                className="icon-btn size-6"
+                onClick={() => actions.move(d.id, true)}
+                title="Move up"
+                aria-label="Move up"
+              >
                 <ChevronUp className="size-4" />
               </button>
-              <button className="icon-btn size-6" onClick={() => actions.move(d.id, false)} title="Move down" aria-label="Move down">
+              <button
+                className="icon-btn size-6"
+                onClick={() => actions.move(d.id, false)}
+                title="Move down"
+                aria-label="Move down"
+              >
                 <ChevronDown className="size-4" />
               </button>
             </span>
           )}
         </div>
       )}
-      {d.errorMessage && (
-        <p className={`mt-2 text-xs ${running ? "text-warning" : "text-danger"}`}>{d.errorMessage}</p>
-      )}
+      {d.errorMessage && <p className={`mt-2 text-xs ${running ? "text-warning" : "text-danger"}`}>{d.errorMessage}</p>}
+      {details && <DownloadDetails download={d} />}
     </article>
   );
 }
 
-function SegmentBar({ segments, total, paused, value }: { segments: SegmentView[]; total: number; paused: boolean; value: number | null }) {
+function SegmentBar({
+  segments,
+  total,
+  paused,
+  value,
+}: {
+  segments: SegmentView[];
+  total: number;
+  paused: boolean;
+  value: number | null;
+}) {
   return (
     <div
       className="relative h-1.5 overflow-hidden rounded-full bg-white/5"

@@ -54,8 +54,15 @@ export function SchedulerPage() {
   return (
     <div className="space-y-5">
       <div className="flex items-center justify-between">
-        <p className="text-[13px] text-muted">Scheduled downloads start automatically and pause when their window ends.</p>
-        <button className="btn-ghost" onClick={() => setOpen((o) => !o)} disabled={candidates.length === 0} title={candidates.length ? undefined : "Add a download first"}>
+        <p className="text-[13px] text-muted">
+          Scheduled downloads start automatically and pause when their window ends.
+        </p>
+        <button
+          className="btn-ghost"
+          onClick={() => setOpen((o) => !o)}
+          disabled={candidates.length === 0}
+          title={candidates.length ? undefined : "Add a download first"}
+        >
           <CalendarPlus className="size-4" />
           New schedule
         </button>
@@ -99,12 +106,15 @@ export function SchedulerPage() {
                   <p className="truncate font-medium">{s.filename}</p>
                   <p className="tabular mt-0.5 text-xs text-muted">
                     {formatDateTime(s.startAt)}
-                    {s.stopAt ? ` – ${formatDateTime(s.stopAt)}` : ""} · <span className="capitalize">{s.recurrence}</span>
+                    {s.stopAt ? ` – ${formatDateTime(s.stopAt)}` : ""} ·{" "}
+                    <span className="capitalize">{s.recurrence}</span>
                     {s.nextRun && s.state === "upcoming" ? ` · next ${formatDateTime(s.nextRun)}` : ""}
                   </p>
                 </div>
                 <StatusBadge status={s.downloadStatus} />
-                <span className={`rounded-md px-2 py-0.5 text-[11px] font-medium capitalize ${STATE_TONE[s.state]}`}>{s.state}</span>
+                <span className={`rounded-md px-2 py-0.5 text-[11px] font-medium capitalize ${STATE_TONE[s.state]}`}>
+                  {s.state}
+                </span>
                 <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted">
                   <input
                     type="checkbox"
@@ -114,7 +124,11 @@ export function SchedulerPage() {
                   />
                   On
                 </label>
-                <button className="icon-btn hover:text-danger" onClick={() => void act(api.deleteSchedule(s.id))} aria-label={`Delete schedule for ${s.filename}`}>
+                <button
+                  className="icon-btn hover:text-danger"
+                  onClick={() => void act(api.deleteSchedule(s.id))}
+                  aria-label={`Delete schedule for ${s.filename}`}
+                >
                   <Trash2 className="size-4" />
                 </button>
               </li>

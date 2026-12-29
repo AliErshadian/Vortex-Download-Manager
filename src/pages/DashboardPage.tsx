@@ -32,7 +32,10 @@ export function DashboardPage() {
   if (!dashboard) return error ? <ErrorBanner message={error} onRetry={() => void reload()} /> : <Loading />;
 
   const { counts } = dashboard;
-  const liveDelta = dashboard.active.reduce((sum, d) => sum + (withProgress(d, progress[d.id]).downloadedBytes - d.downloadedBytes), 0);
+  const liveDelta = dashboard.active.reduce(
+    (sum, d) => sum + (withProgress(d, progress[d.id]).downloadedBytes - d.downloadedBytes),
+    0,
+  );
   const traffic = dashboard.traffic.map((t, i, all) =>
     i === all.length - 1 ? { ...t, downloaded: t.downloaded + Math.max(0, liveDelta) } : t,
   );
@@ -45,10 +48,34 @@ export function DashboardPage() {
     <div className="space-y-5">
       {error && <ErrorBanner message={error} onRetry={() => void reload()} />}
       <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
-        <StatCard label="Total Downloads" value={counts.total.toLocaleString()} hint={`${counts.completed} completed · ${counts.failed} failed`} icon={List} tone="#8b7cff" />
-        <StatCard label="Active Downloads" value={counts.active.toLocaleString()} hint={`${counts.queued} queued · ${counts.paused} paused`} icon={Activity} tone="#22d3ee" />
-        <StatCard label="Downloaded Data" value={formatBytes(Math.max(0, counts.downloadedBytes + liveDelta))} hint="Across all downloads" icon={HardDrive} tone="#34d399" />
-        <StatCard label="Current Download Speed" value={formatSpeed(speed)} hint={`Peak ${formatSpeed(peak)} in the last minute`} icon={Gauge} tone="#fbbf24" />
+        <StatCard
+          label="Total Downloads"
+          value={counts.total.toLocaleString()}
+          hint={`${counts.completed} completed · ${counts.failed} failed`}
+          icon={List}
+          tone="#8b7cff"
+        />
+        <StatCard
+          label="Active Downloads"
+          value={counts.active.toLocaleString()}
+          hint={`${counts.queued} queued · ${counts.paused} paused`}
+          icon={Activity}
+          tone="#22d3ee"
+        />
+        <StatCard
+          label="Downloaded Data"
+          value={formatBytes(Math.max(0, counts.downloadedBytes + liveDelta))}
+          hint="Across all downloads"
+          icon={HardDrive}
+          tone="#34d399"
+        />
+        <StatCard
+          label="Current Download Speed"
+          value={formatSpeed(speed)}
+          hint={`Peak ${formatSpeed(peak)} in the last minute`}
+          icon={Gauge}
+          tone="#fbbf24"
+        />
       </div>
 
       <div className="grid gap-5 xl:grid-cols-3">
@@ -56,7 +83,11 @@ export function DashboardPage() {
           className="xl:col-span-2"
           title="Live Speed"
           subtitle="Download throughput over the last 60 seconds"
-          action={<span className="tabular rounded-md bg-accent/10 px-2 py-1 text-xs font-medium text-accent">{formatSpeed(speed)}</span>}
+          action={
+            <span className="tabular rounded-md bg-accent/10 px-2 py-1 text-xs font-medium text-accent">
+              {formatSpeed(speed)}
+            </span>
+          }
         >
           <SpeedChart samples={history} />
         </Panel>
@@ -79,12 +110,22 @@ export function DashboardPage() {
           </div>
           {dashboard.active.length === 0 ? (
             <div className="panel flex flex-1">
-              <EmptyState compact icon={Download} title="No active downloads" description="Downloads in progress will appear here with their speed, progress and connections." />
+              <EmptyState
+                compact
+                icon={Download}
+                title="No active downloads"
+                description="Downloads in progress will appear here with their speed, progress and connections."
+              />
             </div>
           ) : (
             <div className="space-y-3">
               {dashboard.active.map((d) => (
-                <DownloadCard key={d.id} download={withProgress(d, progress[d.id])} category={categoryOf(d.categoryId)} actions={actions} />
+                <DownloadCard
+                  key={d.id}
+                  download={withProgress(d, progress[d.id])}
+                  category={categoryOf(d.categoryId)}
+                  actions={actions}
+                />
               ))}
             </div>
           )}
@@ -98,21 +139,31 @@ export function DashboardPage() {
           }
         >
           {dashboard.recent.length === 0 ? (
-            <EmptyState compact icon={Inbox} title="Nothing downloaded yet" description="Your most recent downloads will be listed here." />
+            <EmptyState
+              compact
+              icon={Inbox}
+              title="Nothing downloaded yet"
+              description="Your most recent downloads will be listed here."
+            />
           ) : (
             <ul className="-mx-2 space-y-1">
-              {dashboard.recent.map((r) => withProgress(r, progress[r.id])).map((d) => (
-                <li key={d.id} className="flex items-center gap-3 rounded-xl px-2 py-2 transition-colors hover:bg-white/[0.03]">
-                  <FileIcon category={categoryOf(d.categoryId)} />
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-[13px] font-medium">{d.filename}</p>
-                    <p className="tabular text-xs text-faint">
-                      {formatBytes(d.totalBytes ?? d.downloadedBytes)} · {formatDateTime(d.createdAt)}
-                    </p>
-                  </div>
-                  <StatusBadge status={d.status} />
-                </li>
-              ))}
+              {dashboard.recent
+                .map((r) => withProgress(r, progress[r.id]))
+                .map((d) => (
+                  <li
+                    key={d.id}
+                    className="flex items-center gap-3 rounded-xl px-2 py-2 transition-colors hover:bg-white/[0.03]"
+                  >
+                    <FileIcon category={categoryOf(d.categoryId)} />
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-[13px] font-medium">{d.filename}</p>
+                      <p className="tabular text-xs text-faint">
+                        {formatBytes(d.totalBytes ?? d.downloadedBytes)} · {formatDateTime(d.createdAt)}
+                      </p>
+                    </div>
+                    <StatusBadge status={d.status} />
+                  </li>
+                ))}
             </ul>
           )}
         </Panel>
@@ -121,7 +172,17 @@ export function DashboardPage() {
   );
 }
 
-function TrafficStat({ icon: Icon, label, value, color }: { icon: typeof ArrowDown; label: string; value: number; color: string }) {
+function TrafficStat({
+  icon: Icon,
+  label,
+  value,
+  color,
+}: {
+  icon: typeof ArrowDown;
+  label: string;
+  value: number;
+  color: string;
+}) {
   return (
     <div className="rounded-xl border border-line bg-canvas/60 px-3 py-2.5">
       <p className="flex items-center gap-1.5 text-[11px] text-muted">

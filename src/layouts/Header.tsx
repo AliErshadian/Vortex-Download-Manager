@@ -34,7 +34,7 @@ export function Header({ onAdd }: { onAdd: () => void }) {
       </div>
       <div className="flex items-center gap-2.5">
         <SpeedIndicator />
-        <button className="btn-primary" onClick={onAdd}>
+        <button className="btn-primary" onClick={onAdd} title="New download (Ctrl+N)">
           <Plus className="size-4" />
           New download
         </button>

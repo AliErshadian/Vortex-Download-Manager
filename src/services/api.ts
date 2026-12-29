@@ -3,6 +3,12 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   AddDownload,
   AppInfo,
+  BatchResult,
+  BridgeStatus,
+  ChecksumResult,
+  HistoryEntry,
+  HttpAuth,
+  PendingRequest,
   DownloadProgress,
   AppSettings,
   Category,
@@ -75,6 +81,25 @@ export const api = {
   updateSettings: (settings: AppSettings) => call<SettingsView>("update_settings", { settings }),
   setProxyPassword: (password: string | null) => call<SettingsView>("set_proxy_password", { password }),
   appInfo: () => call<AppInfo>("get_app_info"),
+  inspectWithAuth: (url: string, auth: HttpAuth | null) => call<TransferPlan>("inspect_with_auth", { url, auth }),
+  addBatch: (text: string, saveDir: string | null) => call<BatchResult>("add_batch", { text, saveDir }),
+  retryFailed: () => call<number>("retry_failed"),
+  resumeAll: () => call<number>("resume_all"),
+  pauseAll: () => call<number>("pause_all"),
+  removeDownload: (id: string) => call<void>("remove_download", { id }),
+  clearFinished: () => call<number>("clear_finished"),
+  verifyChecksum: (id: string, expected: string | null) => call<ChecksumResult>("verify_checksum", { id, expected }),
+  history: () => call<HistoryEntry[]>("list_history"),
+  clearHistory: () => call<void>("clear_history"),
+  setCategoryFolder: (id: string, folder: string | null) => call<Category[]>("set_category_folder", { id, folder }),
+  pickFolder: () => call<string | null>("pick_folder"),
+  exportDownloads: () => call<number | null>("export_downloads"),
+  importDownloads: () => call<BatchResult | null>("import_downloads"),
+  browserStatus: () => call<BridgeStatus>("browser_status"),
+  browserToken: () => call<string>("browser_token"),
+  rotateBrowserToken: () => call<string>("rotate_browser_token"),
+  pendingBrowserRequests: () => call<PendingRequest[]>("pending_browser_requests"),
+  resolveBrowserRequest: (id: string, accept: boolean) => call<void>("resolve_browser_request", { id, accept }),
 };
 
 export function onTelemetry(handler: (t: Telemetry) => void): Promise<UnlistenFn> {
@@ -87,4 +112,8 @@ export function onStateChanged(handler: (scope: ChangeScope) => void): Promise<U
 
 export function onProgress(handler: (updates: DownloadProgress[]) => void): Promise<UnlistenFn> {
   return listen<DownloadProgress[]>("vortex://progress", (e) => handler(e.payload));
+}
+
+export function onBrowserRequest(handler: () => void): Promise<UnlistenFn> {
+  return listen("vortex://browser-request", () => handler());
 }

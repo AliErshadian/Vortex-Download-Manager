@@ -1,5 +1,6 @@
 //! VORTEX desktop backend.
 
+pub mod browser;
 pub mod commands;
 pub mod config;
 pub mod database;
@@ -69,6 +70,8 @@ pub fn run() {
                 .open_js_links_on_click(false)
                 .build(),
         )
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(setup)
         .invoke_handler(commands::handler())
         .build(tauri::generate_context!());

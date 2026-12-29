@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { Plus, Trash2 } from "lucide-react";
+import { FolderInput, Plus, Trash2, X } from "lucide-react";
 import { categoryIcon } from "@/components/FileIcon";
 import { ErrorBanner, Panel } from "@/components/ui";
 import { api, errorMessage } from "@/services/api";
@@ -38,6 +38,24 @@ export function CategoriesPage() {
     setError(null);
     try {
       setCategories(await api.deleteCategory(id));
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
+  const chooseFolder = async (id: string) => {
+    setError(null);
+    try {
+      const folder = await api.pickFolder();
+      if (folder) setCategories(await api.setCategoryFolder(id, folder));
+    } catch (err) {
+      setError(errorMessage(err));
+    }
+  };
+
+  const clearFolder = async (id: string) => {
+    try {
+      setCategories(await api.setCategoryFolder(id, null));
     } catch (err) {
       setError(errorMessage(err));
     }
@@ -112,6 +130,20 @@ export function CategoriesPage() {
                   </span>
                 ))}
                 {c.extensions.length === 0 && <span className="text-xs text-faint">No extensions</span>}
+              </div>
+              <div className="mt-4 flex items-center gap-2 border-t border-line pt-3 text-xs">
+                <FolderInput className="size-3.5 shrink-0 text-faint" />
+                <span className="min-w-0 flex-1 truncate text-muted" title={c.saveDir ?? undefined}>
+                  {c.saveDir ?? "Default folder"}
+                </span>
+                {c.saveDir && (
+                  <button className="icon-btn size-6" onClick={() => void clearFolder(c.id)} aria-label={`Reset ${c.name} folder`}>
+                    <X className="size-3.5" />
+                  </button>
+                )}
+                <button className="text-accent hover:underline" onClick={() => void chooseFolder(c.id)}>
+                  Change
+                </button>
               </div>
             </article>
           );

@@ -3,6 +3,7 @@ import { AppLayout } from "@/layouts/AppLayout";
 import { CategoriesPage } from "@/pages/CategoriesPage";
 import { DashboardPage } from "@/pages/DashboardPage";
 import { DownloadsPage } from "@/pages/DownloadsPage";
+import { HistoryPage } from "@/pages/HistoryPage";
 import { SchedulerPage } from "@/pages/SchedulerPage";
 import { SettingsPage } from "@/pages/SettingsPage";
 import { useAppStore } from "@/store/appStore";
@@ -16,6 +17,8 @@ function Page({ page }: { page: PageId }) {
       return <CategoriesPage />;
     case "scheduler":
       return <SchedulerPage />;
+    case "history":
+      return <HistoryPage />;
     case "settings":
       return <SettingsPage />;
     default:

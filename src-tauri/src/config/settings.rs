@@ -10,6 +10,49 @@ use crate::network::proxy::ProxyConfig;
 use crate::utils::{Result, VortexError};
 
 pub const PROXY_PASSWORD_KEY: &str = "proxy.password";
+pub const BROWSER_TOKEN_KEY: &str = "browser.token";
+
+/// What to do when a URL is already in the download list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum DuplicatePolicy {
+    /// Refuse unless the caller confirms.
+    #[default]
+    Ask,
+    /// Always refuse.
+    Skip,
+    /// Download again under a new name.
+    Allow,
+}
+
+impl DuplicatePolicy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Skip => "skip",
+            Self::Allow => "allow",
+        }
+    }
+
+    fn parse(v: &str) -> Self {
+        match v {
+            "skip" => Self::Skip,
+            "allow" => Self::Allow,
+            _ => Self::Ask,
+        }
+    }
+}
+
+/// Returns a readable canonical form of a validated folder.
+pub fn clean_dir(dir: &str) -> Result<String> {
+    let dir = validate_download_dir(Path::new(dir.trim()))?;
+    let dir = dir.to_string_lossy();
+    // Drop the Windows verbatim prefix so the stored path stays readable.
+    Ok(match dir.strip_prefix(r"\\?\") {
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
+        _ => dir.into_owned(),
+    })
+}
 
 /// User-editable settings. Secrets are never part of this struct.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +65,35 @@ pub struct AppSettings {
     pub speed_limit: u64,
     pub max_retries: u32,
     pub proxy: Option<ProxyConfig>,
+    /// Custom User-Agent; empty uses the default.
+    #[serde(default)]
+    pub user_agent: String,
+    /// Folder for temporary files; empty keeps them beside the destination.
+    #[serde(default)]
+    pub temp_dir: String,
+    #[serde(default)]
+    pub duplicate_policy: DuplicatePolicy,
+    #[serde(default = "yes")]
+    pub auto_resume: bool,
+    #[serde(default = "yes")]
+    pub notifications: bool,
+    #[serde(default = "yes")]
+    pub category_folders: bool,
+    #[serde(default)]
+    pub browser_integration: bool,
+    #[serde(default = "default_port")]
+    pub browser_port: u16,
+    /// Start downloads sent by a browser extension without asking.
+    #[serde(default)]
+    pub browser_auto_accept: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn default_port() -> u16 {
+    47_811
 }
 
 impl AppSettings {
@@ -33,17 +105,36 @@ impl AppSettings {
             speed_limit: 0,
             max_retries: 5,
             proxy: None,
+            user_agent: String::new(),
+            temp_dir: String::new(),
+            duplicate_policy: DuplicatePolicy::Ask,
+            auto_resume: true,
+            notifications: true,
+            category_folders: true,
+            browser_integration: false,
+            browser_port: default_port(),
+            browser_auto_accept: false,
         }
     }
 
     pub fn validate(&mut self) -> Result<()> {
-        let dir = validate_download_dir(Path::new(self.download_dir.trim()))?;
-        let dir = dir.to_string_lossy();
-        // Drop the Windows verbatim prefix so the stored path stays readable.
-        self.download_dir = match dir.strip_prefix(r"\\?\") {
-            Some(rest) if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
-            _ => dir.into_owned(),
+        self.download_dir = clean_dir(&self.download_dir)?;
+        self.temp_dir = if self.temp_dir.trim().is_empty() {
+            String::new()
+        } else {
+            clean_dir(&self.temp_dir)?
         };
+        self.user_agent = self.user_agent.trim().to_string();
+        if self.user_agent.len() > 512
+            || reqwest::header::HeaderValue::from_str(&self.user_agent).is_err()
+        {
+            return Err(VortexError::InvalidInput("invalid User-Agent".into()));
+        }
+        if self.browser_port < 1024 {
+            return Err(VortexError::InvalidInput(
+                "browser port must be between 1024 and 65535".into(),
+            ));
+        }
         check_range(
             "simultaneous downloads",
             self.max_concurrent_downloads,
@@ -104,6 +195,18 @@ impl AppSettings {
             speed_limit: read(&stored, "speed_limit", d.speed_limit),
             max_retries: read(&stored, "max_retries", d.max_retries),
             proxy,
+            user_agent: stored.get("user_agent").cloned().unwrap_or_default(),
+            temp_dir: stored.get("temp_dir").cloned().unwrap_or_default(),
+            duplicate_policy: stored
+                .get("duplicate_policy")
+                .map(|v| DuplicatePolicy::parse(v))
+                .unwrap_or_default(),
+            auto_resume: read(&stored, "auto_resume", d.auto_resume),
+            notifications: read(&stored, "notifications", d.notifications),
+            category_folders: read(&stored, "category_folders", d.category_folders),
+            browser_integration: read(&stored, "browser_integration", d.browser_integration),
+            browser_port: read(&stored, "browser_port", d.browser_port),
+            browser_auto_accept: read(&stored, "browser_auto_accept", d.browser_auto_accept),
         })
     }
 
@@ -126,6 +229,15 @@ impl AppSettings {
             ("max_retries", self.max_retries.to_string()),
             ("proxy.url", proxy_url),
             ("proxy.username", proxy_user),
+            ("user_agent", self.user_agent.clone()),
+            ("temp_dir", self.temp_dir.clone()),
+            ("duplicate_policy", self.duplicate_policy.as_str().into()),
+            ("auto_resume", self.auto_resume.to_string()),
+            ("notifications", self.notifications.to_string()),
+            ("category_folders", self.category_folders.to_string()),
+            ("browser_integration", self.browser_integration.to_string()),
+            ("browser_port", self.browser_port.to_string()),
+            ("browser_auto_accept", self.browser_auto_accept.to_string()),
         ])
         .await
     }

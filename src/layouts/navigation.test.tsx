@@ -24,6 +24,7 @@ describe("navigation", () => {
       "Failed",
       "Categories",
       "Scheduler",
+      "History",
       "Settings",
     ]);
     fireEvent.click(screen.getByTitle("Settings"));

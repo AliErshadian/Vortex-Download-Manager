@@ -1,3 +1,5 @@
+import type { BatchResult } from "@/types";
+
 const UNITS = ["B", "KB", "MB", "GB", "TB", "PB"];
 
 export function formatBytes(bytes: number | null | undefined): string {
@@ -34,4 +36,11 @@ export function formatDateTime(ms: number): string {
 
 export function formatWeekday(ms: number): string {
   return new Date(ms).toLocaleDateString(undefined, { weekday: "short", timeZone: "UTC" });
+}
+
+export function describeBatch(r: BatchResult): string {
+  const parts = [`Added ${r.added}`];
+  if (r.skipped) parts.push(`skipped ${r.skipped} duplicate${r.skipped === 1 ? "" : "s"}`);
+  if (r.failed.length) parts.push(`${r.failed.length} failed`);
+  return parts.join(", ");
 }

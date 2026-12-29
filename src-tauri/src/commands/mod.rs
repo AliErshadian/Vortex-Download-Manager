@@ -2,6 +2,7 @@
 
 pub mod categories;
 pub mod downloads;
+pub mod features;
 pub mod settings;
 
 use std::sync::Arc;
@@ -34,5 +35,24 @@ pub fn handler() -> impl Fn(tauri::ipc::Invoke) -> bool + Send + Sync + 'static 
         settings::update_settings,
         settings::set_proxy_password,
         settings::get_app_info,
+        features::inspect_with_auth,
+        features::add_batch,
+        features::retry_failed,
+        features::resume_all,
+        features::pause_all,
+        features::remove_download,
+        features::clear_finished,
+        features::verify_checksum,
+        features::list_history,
+        features::clear_history,
+        features::set_category_folder,
+        features::pick_folder,
+        features::export_downloads,
+        features::import_downloads,
+        features::browser_status,
+        features::browser_token,
+        features::rotate_browser_token,
+        features::pending_browser_requests,
+        features::resolve_browser_request,
     ]
 }

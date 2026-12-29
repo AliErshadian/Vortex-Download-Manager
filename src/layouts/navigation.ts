@@ -5,6 +5,7 @@ import {
   CircleCheck,
   Clock,
   FolderTree,
+  History,
   LayoutDashboard,
   List,
   Settings,
@@ -40,7 +41,8 @@ export const NAV_GROUPS: { title: string; items: NavItem[] }[] = [
     items: [
       { id: "categories", label: "Categories", description: "Organize downloads by file type", icon: FolderTree },
       { id: "scheduler", label: "Scheduler", description: "Downloads planned for a later time", icon: CalendarClock },
-      { id: "settings", label: "Settings", description: "Storage, connections and network", icon: Settings },
+      { id: "history", label: "History", description: "A log of download activity", icon: History },
+      { id: "settings", label: "Settings", description: "Storage, connections, network and integrations", icon: Settings },
     ],
   },
 ];

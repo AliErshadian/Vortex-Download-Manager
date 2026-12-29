@@ -34,6 +34,10 @@ export interface DownloadView {
   segments: SegmentView[];
   priority: number;
   retryCount: number;
+  sha256: string | null;
+  sha256Verified: boolean;
+  detectedType: string | null;
+  contentType: string | null;
   categoryId: string | null;
   errorMessage: string | null;
   createdAt: number;
@@ -60,7 +64,52 @@ export interface AddDownload {
   connections: number | null;
   priority: number | null;
   schedule: ScheduleInput | null;
+  auth: HttpAuth | null;
+  allowDuplicate: boolean;
 }
+
+export type HttpAuth =
+  | { kind: "basic"; username: string; password: string }
+  | { kind: "bearer"; token: string };
+
+export interface BatchResult {
+  added: number;
+  skipped: number;
+  failed: { url: string; error: string }[];
+}
+
+export interface HistoryEntry {
+  id: number;
+  downloadId: string | null;
+  filename: string;
+  event: string;
+  bytes: number;
+  detail: string | null;
+  createdAt: number;
+}
+
+export interface ChecksumResult {
+  sha256: string;
+  matches: boolean | null;
+}
+
+export interface BridgeStatus {
+  running: boolean;
+  address: string | null;
+  pending: number;
+}
+
+export interface PendingRequest {
+  id: string;
+  url: string;
+  filename: string | null;
+  referer: string | null;
+  hasCookies: boolean;
+  origin: string;
+  receivedAt: number;
+}
+
+export type DuplicatePolicy = "ask" | "skip" | "allow";
 
 export type Recurrence = "once" | "daily" | "weekly";
 
@@ -158,6 +207,15 @@ export interface AppSettings {
   speedLimit: number;
   maxRetries: number;
   proxy: ProxyConfig | null;
+  userAgent: string;
+  tempDir: string;
+  duplicatePolicy: DuplicatePolicy;
+  autoResume: boolean;
+  notifications: boolean;
+  categoryFolders: boolean;
+  browserIntegration: boolean;
+  browserPort: number;
+  browserAutoAccept: boolean;
 }
 
 export interface SettingsView {
@@ -172,6 +230,7 @@ export interface TransferPlan {
   categoryId: string | null;
   resumable: boolean;
   segments: { start: number; end: number }[];
+  duplicateOf: string | null;
   remote: {
     finalUrl: string;
     filename: string;
@@ -199,4 +258,5 @@ export type PageId =
   | "failed"
   | "categories"
   | "scheduler"
+  | "history"
   | "settings";

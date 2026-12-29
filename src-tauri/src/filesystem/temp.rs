@@ -62,7 +62,19 @@ pub fn remove_temp_file(root: &Path, download_id: &str) -> Result<bool> {
 
 /// Moves a finished temporary file to its destination without overwriting.
 pub fn finalize_temp_file(root: &Path, download_id: &str, filename: &str) -> Result<PathBuf> {
-    let source = temp_path(root, download_id)?;
+    finalize_from(root, root, download_id, filename)
+}
+
+/// Like [`finalize_temp_file`] for a temporary file kept in another folder.
+/// Across filesystems the data is first copied next to the destination so the
+/// final step is still an atomic rename.
+pub fn finalize_from(
+    temp_root: &Path,
+    root: &Path,
+    download_id: &str,
+    filename: &str,
+) -> Result<PathBuf> {
+    let source = temp_path(temp_root, download_id)?;
     let target = resolve_in_dir(root, filename)?;
     if target.symlink_metadata().is_ok() {
         return Err(VortexError::InvalidState(
@@ -74,8 +86,30 @@ pub fn finalize_temp_file(root: &Path, download_id: &str, filename: &str) -> Res
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644))?;
     }
-    std::fs::rename(&source, &target)?;
-    Ok(target)
+    match std::fs::rename(&source, &target) {
+        Ok(()) => Ok(target),
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            let (staging, mut out) = create_temp_file(root, download_id)?;
+            let copied = (|| -> std::io::Result<()> {
+                std::io::copy(&mut File::open(&source)?, &mut out)?;
+                out.sync_all()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    out.set_permissions(std::fs::Permissions::from_mode(0o644))?;
+                }
+                drop(out);
+                std::fs::rename(&staging, &target)
+            })();
+            if let Err(err) = copied {
+                let _ = std::fs::remove_file(&staging);
+                return Err(err.into());
+            }
+            std::fs::remove_file(&source)?;
+            Ok(target)
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]

@@ -22,10 +22,9 @@ use crate::database::models::{Category, Download, TransferMetadata};
 use crate::events::{ChangeScope, EventSink};
 use crate::filesystem::checksum::sha256_file;
 use crate::filesystem::filename::extension;
+use crate::filesystem::filetype::{sniff_file, with_mime_extension};
 use crate::filesystem::paths::{unique_filename, validate_download_dir};
-use crate::filesystem::temp::{
-    create_temp_file, finalize_temp_file, open_temp_file, remove_temp_file,
-};
+use crate::filesystem::temp::{create_temp_file, finalize_from, open_temp_file, remove_temp_file};
 use crate::network::headers::{build_headers, validate_range_response};
 use crate::network::http::{HttpClient, RemoteMetadata, metadata_from, network_error};
 use crate::security::url_policy::validate_download_url;
@@ -42,6 +41,8 @@ pub struct TransferPlan {
     pub category_id: Option<String>,
     pub resumable: bool,
     pub segments: Vec<ByteRange>,
+    /// Filename of an existing download of the same URL.
+    pub duplicate_of: Option<String>,
 }
 
 /// Prepares transfers by validating the URL and inspecting the remote file.
@@ -50,6 +51,7 @@ pub struct Downloader<'a> {
     pub connections: &'a ConnectionPool,
     pub retry: RetryPolicy,
     pub max_segments: u32,
+    pub category_folders: bool,
 }
 
 impl Downloader<'_> {
@@ -62,12 +64,14 @@ impl Downloader<'_> {
     ) -> Result<TransferPlan> {
         let url = validate_download_url(raw_url)?;
         let headers = build_headers(headers)?;
-        let remote = {
+        let mut remote = {
             let _slot = self.connections.acquire("probe").await?;
             self.retry.run(|| self.http.probe(&url, &headers)).await?
         };
+        remote.filename = with_mime_extension(&remote.filename, remote.content_type.as_deref());
         let category = categorize(&remote.filename, categories);
         let dir = category
+            .filter(|_| self.category_folders)
             .and_then(|c| c.save_dir.as_deref())
             .map(Path::new)
             .unwrap_or(save_dir);
@@ -85,6 +89,7 @@ impl Downloader<'_> {
             resumable: supports_resume(&remote),
             segments,
             remote,
+            duplicate_of: None,
         })
     }
 }
@@ -181,6 +186,13 @@ pub struct TransferContext {
     pub events: Arc<dyn EventSink>,
     /// Serializes choosing and writing final filenames.
     pub finalize_lock: Arc<Mutex<()>>,
+    /// Extra request headers, including credentials.
+    pub headers: HeaderMap,
+}
+
+/// Folder holding a download's temporary file.
+pub fn temp_root(download: &Download) -> PathBuf {
+    PathBuf::from(download.temp_dir.as_deref().unwrap_or(&download.save_dir))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,9 +220,15 @@ pub async fn run_transfer(
     // Reuse a partial file only when the stored metadata allows resuming.
     let stored = download.downloaded_bytes.max(0) as u64;
     let stored_total = download.total_bytes.map(|t| t.max(0) as u64);
+    let tmp = if download.temp_dir.is_some() {
+        let t = temp_root(&download);
+        blocking(move || validate_download_dir(&t)).await?
+    } else {
+        dir.clone()
+    };
     let existing = blocking({
-        let (dir, id) = (dir.clone(), id.clone());
-        move || open_temp_file(&dir, &id)
+        let (tmp, id) = (tmp.clone(), id.clone());
+        move || open_temp_file(&tmp, &id)
     })
     .await?;
     let remote = stored_metadata(&download);
@@ -288,7 +306,7 @@ pub async fn run_transfer(
         signal = stopped(&mut stop) => return Ok(outcome_of(signal)),
     };
 
-    let mut headers = HeaderMap::new();
+    let mut headers = ctx.headers.clone();
     headers.insert(
         header::ACCEPT_ENCODING,
         HeaderValue::from_static("identity"),
@@ -364,7 +382,7 @@ pub async fn run_transfer(
         Some(existing) => existing,
         None => {
             blocking({
-                let (dir, id) = (dir.clone(), id.clone());
+                let (dir, id) = (tmp.clone(), id.clone());
                 move || {
                     remove_temp_file(&dir, &id)?;
                     create_temp_file(&dir, &id)
@@ -513,7 +531,8 @@ pub(super) async fn finalize(
     dir: &Path,
     bytes: u64,
 ) -> Result<()> {
-    let temp = crate::filesystem::temp::temp_path(dir, &download.id)?;
+    let tmp = temp_root(download);
+    let temp = crate::filesystem::temp::temp_path(&tmp, &download.id)?;
     let digest = sha256_file(&temp).await?;
     if let Some(expected) = &download.sha256_expected
         && *expected != digest
@@ -524,16 +543,28 @@ pub(super) async fn finalize(
             "SHA-256 checksum mismatch".into(),
         ));
     }
+    let detected = blocking({
+        let temp = temp.clone();
+        move || Ok(sniff_file(&temp))
+    })
+    .await?;
+    let mut wanted = download.filename.clone();
+    if let Some(kind) = detected {
+        let categories = ctx.repo.categories().await?;
+        let category = categorize(&format!("file.{kind}"), &categories).map(|c| c.id.clone());
+        ctx.repo
+            .set_detected_type(&download.id, kind, category.as_deref())
+            .await?;
+        if extension(&wanted).is_none() {
+            wanted = format!("{wanted}.{kind}");
+        }
+    }
     let _guard = ctx.finalize_lock.lock().await;
     let filename = blocking({
-        let (dir, id, name) = (
-            dir.to_path_buf(),
-            download.id.clone(),
-            download.filename.clone(),
-        );
+        let (dir, id, name) = (dir.to_path_buf(), download.id.clone(), wanted);
         move || {
             let name = unique_filename(&dir, &name)?;
-            finalize_temp_file(&dir, &id, &name)?;
+            finalize_from(&tmp, &dir, &id, &name)?;
             Ok(name)
         }
     })

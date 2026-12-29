@@ -8,6 +8,7 @@ import type {
   DownloadProgress,
   DownloadView,
   PageId,
+  PendingRequest,
   SpeedSample,
   Telemetry,
 } from "@/types";
@@ -26,6 +27,8 @@ interface AppState {
   notice: string | null;
   revisions: Record<ChangeScope, number>;
   progress: Record<string, DownloadProgress>;
+  browserRequests: PendingRequest[];
+  loadBrowserRequests: () => Promise<void>;
   pushProgress: (updates: DownloadProgress[]) => void;
   navigate: (page: PageId) => void;
   loadDashboard: () => Promise<void>;
@@ -61,6 +64,14 @@ export const useAppStore = create<AppState>((set, get) => ({
   notice: null,
   revisions: { downloads: 0, categories: 0, settings: 0 },
   progress: {},
+  browserRequests: [],
+  loadBrowserRequests: async () => {
+    try {
+      set({ browserRequests: await api.pendingBrowserRequests() });
+    } catch {
+      set({ browserRequests: [] });
+    }
+  },
 
   pushProgress: (updates) => set({ progress: Object.fromEntries(updates.map((u) => [u.id, u])) }),
 

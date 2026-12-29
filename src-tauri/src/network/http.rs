@@ -39,8 +39,21 @@ impl HttpClient {
         proxy: Option<&ProxyConfig>,
         proxy_password: Option<&Zeroizing<String>>,
     ) -> Result<Self> {
+        Self::with_user_agent(proxy, proxy_password, "")
+    }
+
+    pub fn with_user_agent(
+        proxy: Option<&ProxyConfig>,
+        proxy_password: Option<&Zeroizing<String>>,
+        user_agent: &str,
+    ) -> Result<Self> {
+        let agent = if user_agent.is_empty() {
+            concat!("VORTEX/", env!("CARGO_PKG_VERSION"))
+        } else {
+            user_agent
+        };
         let mut builder = Client::builder()
-            .user_agent(concat!("VORTEX/", env!("CARGO_PKG_VERSION")))
+            .user_agent(agent)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(15))
             .read_timeout(Duration::from_secs(30))

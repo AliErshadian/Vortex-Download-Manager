@@ -10,6 +10,7 @@ export interface DownloadActions {
   resume: (id: string) => void;
   setPriority: (id: string, priority: number) => void;
   move: (id: string, up: boolean) => void;
+  remove: (id: string) => void;
 }
 
 export function useDownloadActions(): DownloadActions {
@@ -24,6 +25,7 @@ export function useDownloadActions(): DownloadActions {
       openFolder: (id) => run(api.openFolder(id)),
       setPriority: (id, priority) => run(api.setPriority(id, priority)),
       move: (id, up) => run(api.moveInQueue(id, up)),
+      remove: (id) => run(api.removeDownload(id)),
     };
   }, [notify]);
 }

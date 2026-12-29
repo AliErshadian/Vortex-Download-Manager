@@ -24,6 +24,9 @@ pub struct Resource {
     /// Answer range requests with a range that starts at the wrong offset.
     pub bad_range: bool,
     pub status: u16,
+    /// Required Authorization header value.
+    pub require_auth: Option<String>,
+    pub content_type: String,
     /// Answer this many upcoming GET requests with 503.
     pub fail_gets: usize,
     /// Serve ranges without sending Accept-Ranges.
@@ -49,6 +52,8 @@ impl Resource {
             no_length: false,
             bad_range: false,
             status: 200,
+            require_auth: None,
+            content_type: "application/octet-stream".into(),
             fail_gets: 0,
             hide_accept_ranges: false,
             ignore_ranges: false,
@@ -64,6 +69,7 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub range: Option<String>,
+    pub headers: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -174,6 +180,7 @@ async fn handle(mut socket: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
             method: method.clone(),
             path: path.clone(),
             range: range.clone(),
+            headers: headers.clone(),
         });
         let found = st.resources.get(&path).cloned();
         if method == "GET"
@@ -196,6 +203,16 @@ async fn handle(mut socket: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
         }
         socket
             .write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        return Ok(());
+    }
+    if let Some(want) = &res.require_auth
+        && headers.get("authorization") != Some(want)
+    {
+        socket
+            .write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await?;
         return Ok(());
     }
@@ -266,7 +283,10 @@ async fn handle(mut socket: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
     } else {
         "HTTP/1.1 200 OK\r\n"
     });
-    head.push_str("Content-Type: application/octet-stream\r\nConnection: close\r\n");
+    head.push_str(&format!(
+        "Content-Type: {}\r\nConnection: close\r\n",
+        res.content_type
+    ));
     if !res.no_length {
         head.push_str(&format!("Content-Length: {len}\r\n"));
     }

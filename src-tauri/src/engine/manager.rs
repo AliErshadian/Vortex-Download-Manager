@@ -11,14 +11,14 @@ use zeroize::Zeroizing;
 use super::connection::{ConnectionPool, GLOBAL_CONNECTION_LIMIT};
 use super::downloader::{
     Downloader, LiveProgress, StopSignal, TransferContext, TransferOutcome, TransferPlan, blocking,
-    categorize, run_transfer, stopped,
+    categorize, run_transfer, stopped, temp_root,
 };
 use super::resume::recover_after_restart;
 use super::retry::RetryPolicy;
 use super::scheduler::{self, ScheduleState};
 use super::segment::SegmentView;
 use super::speed::{SpeedSample, SpeedTracker, eta_seconds};
-use crate::config::settings::PROXY_PASSWORD_KEY;
+use crate::config::settings::{DuplicatePolicy, PROXY_PASSWORD_KEY};
 use crate::config::{AppPaths, AppSettings};
 use crate::database::models::{
     Category, Download, DownloadCounts, DownloadFilter, DownloadStatus, NewDownload, Recurrence,
@@ -31,6 +31,7 @@ use crate::filesystem::paths::{
     existing_file_in_dir, unique_filename_excluding, validate_download_dir,
 };
 use crate::filesystem::temp::remove_temp_file;
+use crate::network::auth::HttpAuth;
 use crate::network::http::HttpClient;
 use crate::security::credentials::CredentialVault;
 use crate::utils::time::{DAY_MS, now_ms, start_of_day};
@@ -65,6 +66,10 @@ pub struct DownloadView {
     pub segments: Vec<SegmentView>,
     pub priority: i64,
     pub retry_count: i64,
+    pub sha256: Option<String>,
+    pub sha256_verified: bool,
+    pub detected_type: Option<String>,
+    pub content_type: Option<String>,
     pub category_id: Option<String>,
     pub error_message: Option<String>,
     pub created_at: i64,
@@ -152,6 +157,14 @@ pub struct AddDownload {
     pub priority: Option<i64>,
     /// Holds the download until this schedule starts it.
     pub schedule: Option<ScheduleInput>,
+    pub auth: Option<HttpAuth>,
+    /// Referer sent with the request.
+    pub referer: Option<String>,
+    /// Cookies sent with the request; stored encrypted.
+    pub cookies: Option<String>,
+    /// Download even if the URL is already in the list.
+    #[serde(default)]
+    pub allow_duplicate: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -248,6 +261,7 @@ pub struct ManagerState {
     scheduled: std::sync::Mutex<HashSet<String>>,
     background: std::sync::Mutex<Option<JoinHandle<()>>>,
     traffic_lock: Mutex<()>,
+    browser: crate::browser::BrowserBridge,
 }
 
 impl DownloadManager {
@@ -274,8 +288,9 @@ impl DownloadManager {
             scheduled: std::sync::Mutex::default(),
             background: std::sync::Mutex::default(),
             traffic_lock: Mutex::new(()),
+            browser: crate::browser::BrowserBridge::default(),
         }));
-        if settings.proxy.is_some() {
+        if settings.proxy.is_some() || !settings.user_agent.is_empty() {
             let http = manager
                 .build_client(&settings)
                 .await
@@ -285,7 +300,16 @@ impl DownloadManager {
                 .ok();
             manager.runtime.write().await.http = http;
         }
-        manager.auto_resume().await?;
+        if settings.auto_resume {
+            manager.auto_resume().await?;
+        } else {
+            for id in manager.repo.auto_resumable().await? {
+                manager.repo.set_auto_resume(&id, false).await?;
+            }
+        }
+        if let Err(err) = manager.apply_browser_settings(&settings).await {
+            tracing::warn!(code = err.code(), "could not start browser integration");
+        }
         manager.run_scheduler().await;
         manager.dispatch().await;
         let weak = Arc::downgrade(&manager.0);
@@ -400,6 +424,7 @@ impl DownloadManager {
     /// Pauses running transfers, persisting their progress, then closes the database.
     pub async fn shutdown(&self) {
         self.closing.store(true, Ordering::SeqCst);
+        self.browser.stop().await;
         self.wake.notify_one();
         let background = self
             .background
@@ -454,6 +479,10 @@ impl DownloadManager {
             max_connections: d.max_connections,
             priority: d.priority,
             retry_count: d.retry_count,
+            sha256_verified: d.sha256_expected.is_some() && d.sha256_expected == d.sha256_actual,
+            sha256: d.sha256_actual,
+            detected_type: d.detected_type,
+            content_type: d.content_type,
             segments,
             speed,
             id: d.id,
@@ -549,6 +578,30 @@ impl DownloadManager {
 
     /// Validates a URL and reports how it would be downloaded.
     pub async fn inspect_url(&self, url: &str) -> Result<TransferPlan> {
+        self.inspect_with(url, &BTreeMap::new()).await
+    }
+
+    /// Inspects a URL using optional credentials.
+    pub async fn inspect_authenticated(
+        &self,
+        url: &str,
+        auth: Option<HttpAuth>,
+    ) -> Result<TransferPlan> {
+        let mut headers = BTreeMap::new();
+        if let Some(auth) = auth {
+            headers.insert(
+                "authorization".to_string(),
+                auth.header_value()?.to_string(),
+            );
+        }
+        self.inspect_with(url, &headers).await
+    }
+
+    async fn inspect_with(
+        &self,
+        url: &str,
+        headers: &BTreeMap<String, String>,
+    ) -> Result<TransferPlan> {
         let (settings, http) = {
             let rt = self.runtime.read().await;
             let http = rt.http.clone().ok_or_else(|| {
@@ -564,10 +617,17 @@ impl DownloadManager {
             // Interactive inspection keeps retries short.
             retry: RetryPolicy::new(settings.max_retries.min(2)),
             max_segments: settings.connections_per_download,
+            category_folders: settings.category_folders,
         };
-        downloader
-            .plan(url, &BTreeMap::new(), &dir, &categories)
-            .await
+        let mut plan = downloader.plan(url, headers, &dir, &categories).await?;
+        if settings.duplicate_policy != DuplicatePolicy::Allow {
+            plan.duplicate_of = self
+                .repo
+                .find_duplicate(&plan.url)
+                .await?
+                .map(|d| d.filename);
+        }
+        Ok(plan)
     }
 
     async fn client(&self) -> Result<HttpClient> {
@@ -605,7 +665,31 @@ impl DownloadManager {
             }
             _ => None,
         };
-        let plan = self.inspect_url(&input.url).await?;
+        let settings = self.runtime.read().await.settings.clone();
+        let (public_headers, secrets) = features::request_headers(&input)?;
+        let mut all_headers = public_headers.clone();
+        all_headers.extend(secrets.headers.clone());
+        let normalized =
+            crate::security::url_policy::validate_download_url(&input.url)?.to_string();
+        let check_duplicate = match settings.duplicate_policy {
+            DuplicatePolicy::Allow => false,
+            DuplicatePolicy::Skip => true,
+            DuplicatePolicy::Ask => !input.allow_duplicate,
+        };
+        if check_duplicate && let Some(d) = self.repo.find_duplicate(&normalized).await? {
+            return Err(VortexError::Duplicate(format!(
+                "this link is already in the list as {}",
+                d.filename
+            )));
+        }
+        let plan = self.inspect_with(&input.url, &all_headers).await?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let sealed = if secrets.is_empty() {
+            None
+        } else {
+            let json = Zeroizing::new(serde_json::to_string(&secrets)?);
+            Some(self.vault().await?.seal(&format!("download:{id}"), &json)?)
+        };
         let dir = match custom_dir {
             Some(dir) => dir,
             None => {
@@ -624,13 +708,19 @@ impl DownloadManager {
         self.client().await?;
 
         let _control = self.control.lock().await;
+        if check_duplicate && let Some(d) = self.repo.find_duplicate(&plan.url).await? {
+            return Err(VortexError::Duplicate(format!(
+                "this link is already in the list as {}",
+                d.filename
+            )));
+        }
         let save_dir = dir.to_string_lossy().into_owned();
         let reserved = self.repo.reserved_filenames(&save_dir).await?;
         let filename =
             blocking(move || unique_filename_excluding(&dir, &requested, &reserved)).await?;
         let total = plan.remote.total_bytes.and_then(|t| i64::try_from(t).ok());
         let new = NewDownload {
-            id: uuid::Uuid::new_v4().to_string(),
+            id,
             url: plan.url,
             category_id: categorize(&filename, &categories).map(|c| c.id.clone()),
             filename,
@@ -649,6 +739,15 @@ impl DownloadManager {
             .into_iter()
             .collect();
         let created = self.repo.create_download(&new, &segments).await?;
+        let temp_dir = (!settings.temp_dir.is_empty()).then_some(settings.temp_dir.as_str());
+        self.repo
+            .set_request_details(
+                &created.id,
+                &serde_json::to_string(&public_headers)?,
+                temp_dir,
+                sealed.as_deref(),
+            )
+            .await?;
         if priority != 0 {
             self.repo.set_priority(&created.id, priority).await?;
         }
@@ -675,6 +774,22 @@ impl DownloadManager {
 
     async fn launch(&self, download: Download, http: HttpClient, retry: RetryPolicy) -> Result<()> {
         let id = download.id.clone();
+        let headers = match self.transfer_headers(&download).await {
+            Ok(h) => h,
+            Err(err) => {
+                self.repo
+                    .set_status(
+                        &id,
+                        DownloadStatus::Failed,
+                        "failed",
+                        Some(&err.to_string()),
+                    )
+                    .await?;
+                self.events.state_changed(ChangeScope::Downloads);
+                return Ok(());
+            }
+        };
+        let notify = self.runtime.read().await.settings.notifications;
         let download = self
             .repo
             .set_status(&id, DownloadStatus::Connecting, "connecting", None)
@@ -686,6 +801,7 @@ impl DownloadManager {
             speed: self.speed.clone(),
             events: self.events.clone(),
             finalize_lock: self.finalize_lock.clone(),
+            headers,
         };
         let live = Arc::new(LiveProgress::new(
             download.downloaded_bytes.max(0) as u64,
@@ -700,8 +816,20 @@ impl DownloadManager {
             let mut map = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
             let task = tokio::spawn(async move {
                 let id = download.id.clone();
+                let filename = download.filename.clone();
                 let result =
                     run_with_retries(&ctx, download, &task_live, stop_rx.clone(), retry).await;
+                if notify {
+                    match &result {
+                        Ok(TransferOutcome::Completed) => {
+                            ctx.events.notify("Download complete", &filename)
+                        }
+                        Err(err) if *stop_rx.borrow() == StopSignal::Run => ctx
+                            .events
+                            .notify("Download failed", &format!("{filename}: {err}")),
+                        _ => {}
+                    }
+                }
                 let settle = match result {
                     Ok(TransferOutcome::Completed | TransferOutcome::Cancelled) => Ok(()),
                     Ok(TransferOutcome::Paused) => ctx
@@ -861,7 +989,7 @@ impl DownloadManager {
             .set_status(id, DownloadStatus::Cancelled, "cancelled", None)
             .await?;
         self.speed.remove(id);
-        let dir = PathBuf::from(&updated.save_dir);
+        let dir = temp_root(&updated);
         let owned_id = id.to_string();
         if let Err(err) = blocking(move || remove_temp_file(&dir, &owned_id)).await {
             tracing::warn!(code = err.code(), "could not remove temporary file");
@@ -1162,6 +1290,7 @@ impl DownloadManager {
     pub async fn update_settings(&self, mut settings: AppSettings) -> Result<SettingsView> {
         settings.validate()?;
         let http = self.build_client(&settings).await?;
+        self.apply_browser_settings(&settings).await?;
         settings.save(&self.repo).await?;
         self.speed.set_limit(settings.speed_limit);
         *self.runtime.write().await = Runtime {
@@ -1194,13 +1323,13 @@ impl DownloadManager {
 
     async fn build_client(&self, settings: &AppSettings) -> Result<HttpClient> {
         let Some(proxy) = &settings.proxy else {
-            return HttpClient::new(None, None);
+            return HttpClient::with_user_agent(None, None, &settings.user_agent);
         };
         let password = match self.repo.secret(PROXY_PASSWORD_KEY).await? {
             Some(sealed) => Some(self.vault().await?.unseal(PROXY_PASSWORD_KEY, &sealed)?),
             None => None,
         };
-        HttpClient::new(Some(proxy), password.as_ref())
+        HttpClient::with_user_agent(Some(proxy), password.as_ref(), &settings.user_agent)
     }
 
     async fn vault(&self) -> Result<Arc<CredentialVault>> {
@@ -1220,6 +1349,9 @@ impl DownloadManager {
         Ok(vault)
     }
 }
+
+mod features;
+pub use features::*;
 
 /// Runs a transfer, retrying transient failures with exponential backoff.
 async fn run_with_retries(

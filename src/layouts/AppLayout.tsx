@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { X } from "lucide-react";
 import { AddDownloadDialog } from "@/components/AddDownloadDialog";
+import { BrowserRequestDialog } from "@/components/BrowserRequestDialog";
 import { useAppStore } from "@/store/appStore";
 import { Header } from "./Header";
 import { Sidebar } from "./Sidebar";
@@ -11,6 +12,17 @@ export function AppLayout({ children }: { children: ReactNode }) {
   const notify = useAppStore((s) => s.notify);
   const [adding, setAdding] = useState(false);
   const close = useCallback(() => setAdding(false), []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        setAdding(true);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   useEffect(() => {
     if (!notice) return;
@@ -30,6 +42,7 @@ export function AppLayout({ children }: { children: ReactNode }) {
         </main>
       </div>
       {adding && <AddDownloadDialog onClose={close} />}
+      <BrowserRequestDialog />
       {notice && (
         <div role="status" className="panel fixed right-6 bottom-6 z-50 flex max-w-sm animate-fade-in items-center gap-3 px-4 py-3 text-[13px]">
           <span className="flex-1">{notice}</span>

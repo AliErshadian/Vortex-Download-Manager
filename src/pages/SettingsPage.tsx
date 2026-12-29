@@ -1,10 +1,12 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import { KeyRound, Save, ShieldCheck } from "lucide-react";
-import { ErrorBanner, Loading, Panel } from "@/components/ui";
+import { BrowserSettings } from "@/components/BrowserSettings";
+import { FolderInput } from "@/components/FolderInput";
+import { ErrorBanner, Loading, Panel, Toggle } from "@/components/ui";
 import { useQuery } from "@/hooks/useQuery";
 import { api, errorMessage } from "@/services/api";
 import { useAppStore } from "@/store/appStore";
-import type { AppSettings } from "@/types";
+import type { AppSettings, DuplicatePolicy } from "@/types";
 
 interface Form {
   downloadDir: string;
@@ -15,6 +17,7 @@ interface Form {
   proxyEnabled: boolean;
   proxyUrl: string;
   proxyUser: string;
+  extra: AppSettings;
 }
 
 function toForm(s: AppSettings): Form {
@@ -27,12 +30,15 @@ function toForm(s: AppSettings): Form {
     proxyEnabled: s.proxy != null,
     proxyUrl: s.proxy?.url ?? "",
     proxyUser: s.proxy?.username ?? "",
+    extra: s,
   };
 }
 
 function fromForm(f: Form): AppSettings {
   const int = (v: string) => Math.max(0, Math.trunc(Number(v) || 0));
   return {
+    ...f.extra,
+    browserPort: int(String(f.extra.browserPort)),
     downloadDir: f.downloadDir,
     maxConcurrentDownloads: int(f.maxConcurrentDownloads),
     connectionsPerDownload: int(f.connectionsPerDownload),
@@ -58,6 +64,8 @@ export function SettingsPage() {
   if (!form || !query.data) return <Loading />;
 
   const set = <K extends keyof Form>(key: K, value: Form[K]) => setForm({ ...form, [key]: value });
+  const setExtra = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => setForm({ ...form, extra: { ...form.extra, [key]: value } });
+  const x = form.extra;
 
   const save = async (e: FormEvent) => {
     e.preventDefault();
@@ -91,9 +99,20 @@ export function SettingsPage() {
     <form onSubmit={save} className="max-w-3xl space-y-5">
       {error && <ErrorBanner message={error} />}
       <Panel title="Storage" subtitle="Where new downloads are saved">
-        <Row label="Download folder">
-          <input className="input" value={form.downloadDir} onChange={(e) => set("downloadDir", e.target.value)} />
-        </Row>
+        <div className="space-y-4">
+          <div className="space-y-1.5">
+            <span className="label">Download folder</span>
+            <FolderInput label="Download folder" value={form.downloadDir} onChange={(v) => set("downloadDir", v)} />
+          </div>
+          <div className="space-y-1.5">
+            <span className="flex justify-between">
+              <span className="label">Temporary files folder</span>
+              <span className="text-[11px] text-faint">Applies to new downloads</span>
+            </span>
+            <FolderInput label="Temporary files folder" placeholder="Same as the download folder" value={x.tempDir} onChange={(v) => setExtra("tempDir", v)} />
+          </div>
+          <Toggle label="Use category folders" hint="Save files into the folder chosen for their category" checked={x.categoryFolders} onChange={(v) => setExtra("categoryFolders", v)} />
+        </div>
       </Panel>
 
       <Panel title="Connections" subtitle="Limits applied by the download engine">
@@ -109,6 +128,23 @@ export function SettingsPage() {
           </Row>
           <Row label="Automatic retries" hint="0 to 20">
             <NumberInput value={form.maxRetries} min={0} max={20} onChange={(v) => set("maxRetries", v)} />
+          </Row>
+        </div>
+      </Panel>
+
+      <Panel title="Behavior" subtitle="How VORTEX handles downloads">
+        <div className="space-y-4">
+          <Toggle label="Resume interrupted downloads on startup" hint="Continue downloads that were running when VORTEX closed" checked={x.autoResume} onChange={(v) => setExtra("autoResume", v)} />
+          <Toggle label="Desktop notifications" hint="Notify when a download finishes or fails" checked={x.notifications} onChange={(v) => setExtra("notifications", v)} />
+          <Row label="When a link is already in the list">
+            <select className="input" value={x.duplicatePolicy} onChange={(e) => setExtra("duplicatePolicy", e.target.value as DuplicatePolicy)}>
+              <option value="ask">Ask before downloading again</option>
+              <option value="skip">Never download duplicates</option>
+              <option value="allow">Always download again</option>
+            </select>
+          </Row>
+          <Row label="User-Agent" hint="Leave empty for the default">
+            <input className="input" placeholder="VORTEX" value={x.userAgent} onChange={(e) => setExtra("userAgent", e.target.value)} />
           </Row>
         </div>
       </Panel>
@@ -155,7 +191,17 @@ export function SettingsPage() {
         )}
       </Panel>
 
-      <div className="flex items-center justify-between">
+      <BrowserSettings
+        enabled={x.browserIntegration}
+        port={x.browserPort}
+        autoAccept={x.browserAutoAccept}
+        saved={query.data.settings}
+        onEnabled={(v) => setExtra("browserIntegration", v)}
+        onPort={(v) => setExtra("browserPort", v)}
+        onAutoAccept={(v) => setExtra("browserAutoAccept", v)}
+      />
+
+      <div className="sticky bottom-0 -mx-2 flex items-center justify-between bg-canvas/90 px-2 py-3 backdrop-blur">
         <p className="flex items-center gap-2 text-xs text-faint">
           <ShieldCheck className="size-4" />
           Credentials are encrypted before they are saved.

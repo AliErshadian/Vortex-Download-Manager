@@ -458,6 +458,112 @@ impl Repository {
         .await?)
     }
 
+    /// Extra per-download data stored right after creation.
+    pub async fn set_request_details(
+        &self,
+        id: &str,
+        headers_json: &str,
+        temp_dir: Option<&str>,
+        sealed: Option<&str>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("UPDATE downloads SET request_headers = ?, temp_dir = ? WHERE id = ?")
+            .bind(headers_json)
+            .bind(temp_dir)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(sealed) = sealed {
+            sqlx::query(
+                "INSERT INTO download_credentials (download_id, sealed, created_at) VALUES (?, ?, ?)",
+            )
+            .bind(id)
+            .bind(sealed)
+            .bind(now_ms())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn credentials(&self, id: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT sealed FROM download_credentials WHERE download_id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
+    pub async fn set_detected_type(
+        &self,
+        id: &str,
+        kind: &str,
+        category: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            "UPDATE downloads SET detected_type = ?, category_id = COALESCE(category_id, ?) WHERE id = ?",
+        )
+        .bind(kind)
+        .bind(category)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// An existing, non-cancelled download of the same URL.
+    pub async fn find_duplicate(&self, url: &str) -> Result<Option<Download>> {
+        Ok(sqlx::query_as::<_, Download>(
+            "SELECT * FROM downloads WHERE url = ? AND status != 'cancelled'
+             ORDER BY created_at DESC LIMIT 1",
+        )
+        .bind(url)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn ids_with_status(&self, status: DownloadStatus) -> Result<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT id FROM downloads WHERE status = ? ORDER BY created_at")
+                .bind(status)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Removes a download record. History entries are kept.
+    pub async fn delete_download(&self, id: &str) -> Result<()> {
+        let r = sqlx::query("DELETE FROM downloads WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if r.rows_affected() == 0 {
+            return Err(VortexError::NotFound("download".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn clear_history(&self) -> Result<()> {
+        sqlx::query("DELETE FROM download_history")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_category_dir(&self, id: &str, dir: Option<&str>) -> Result<()> {
+        let r = sqlx::query("UPDATE download_categories SET save_dir = ? WHERE id = ?")
+            .bind(dir)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if r.rows_affected() == 0 {
+            return Err(VortexError::NotFound("category".into()));
+        }
+        Ok(())
+    }
+
     pub async fn segments(&self, id: &str) -> Result<Vec<DownloadSegment>> {
         Ok(sqlx::query_as::<_, DownloadSegment>(
             "SELECT * FROM download_segments WHERE download_id = ? ORDER BY segment_index",
@@ -829,7 +935,7 @@ impl Repository {
 
     pub async fn has_secrets(&self) -> Result<bool> {
         Ok(sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM application_settings WHERE is_secret = 1)",
+            "SELECT EXISTS(SELECT 1 FROM application_settings WHERE is_secret = 1) OR EXISTS(SELECT 1 FROM download_credentials)",
         )
         .fetch_one(&self.pool)
         .await?)
@@ -1018,6 +1124,16 @@ async fn transition(
 
     if status != DownloadStatus::Queued {
         sqlx::query("DELETE FROM download_queue WHERE download_id = ?")
+            .bind(&current.id)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    if matches!(
+        status,
+        DownloadStatus::Completed | DownloadStatus::Cancelled
+    ) {
+        sqlx::query("DELETE FROM download_credentials WHERE download_id = ?")
             .bind(&current.id)
             .execute(&mut **tx)
             .await?;

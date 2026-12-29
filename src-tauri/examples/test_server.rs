@@ -28,5 +28,11 @@ async fn main() {
         ..Resource::new(8 * 1024 * 1024)
     };
     println!("{}", server.add("/flaky-installer.iso", flaky));
+    let private = Resource {
+        chunk_delay: Duration::from_millis(20),
+        require_auth: Some("Basic dXNlcjpwYXNz".into()),
+        ..Resource::new(6 * 1024 * 1024)
+    };
+    println!("{} (user/pass)", server.add("/private-report.pdf", private));
     std::future::pending::<()>().await;
 }

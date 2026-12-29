@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import type { UnlistenFn } from "@tauri-apps/api/event";
-import { backendAvailable, onProgress, onStateChanged, onTelemetry } from "@/services/api";
+import { backendAvailable, onBrowserRequest, onProgress, onStateChanged, onTelemetry } from "@/services/api";
 import { useAppStore } from "@/store/appStore";
 
 /** Loads initial state and subscribes to backend events. */
@@ -11,6 +11,7 @@ export function useBackendSync() {
     if (!backendAvailable()) return;
     void store.loadCategories();
     void store.loadAppInfo();
+    void store.loadBrowserRequests();
 
     let disposed = false;
     const unlisteners: UnlistenFn[] = [];
@@ -19,6 +20,7 @@ export function useBackendSync() {
     track(onTelemetry(store.pushTelemetry));
     track(onStateChanged(store.applyChange));
     track(onProgress(store.pushProgress));
+    track(onBrowserRequest(() => void store.loadBrowserRequests()));
     return () => {
       disposed = true;
       unlisteners.forEach((off) => off());
