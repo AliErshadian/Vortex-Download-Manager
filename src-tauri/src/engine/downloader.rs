@@ -150,6 +150,13 @@ impl LiveProgress {
             .unwrap_or_default()
     }
 
+    /// Resets live state before another attempt.
+    pub(super) fn reset(&self, downloaded: u64, total: Option<u64>) {
+        *self.layout.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.set_downloaded(downloaded);
+        self.set_total(total);
+    }
+
     pub(super) fn attach_layout(&self, layout: Arc<std::sync::Mutex<Layout>>) {
         *self.layout.lock().unwrap_or_else(|e| e.into_inner()) = Some(layout);
     }
@@ -406,13 +413,23 @@ pub async fn run_transfer(
                     "the server sent more data than expected".into(),
                 ));
             }
-            writer.write_all(&chunk).await?;
-            written += len;
-            live.set_downloaded(written);
-            ctx.speed.record(&id, len);
-            if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
-                checkpoint(ctx, &id, &mut writer, written).await?;
-                last_checkpoint = Instant::now();
+            let mut rest = &chunk[..];
+            while !rest.is_empty() {
+                let (slice, tail) = rest.split_at(rest.len().min(ctx.speed.slice_len()));
+                rest = tail;
+                let n = slice.len() as u64;
+                tokio::select! {
+                    _ = ctx.speed.throttle(n) => {}
+                    signal = stopped(&mut stop) => return Ok(Some(signal)),
+                }
+                writer.write_all(slice).await?;
+                written += n;
+                live.set_downloaded(written);
+                ctx.speed.record(&id, n);
+                if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
+                    checkpoint(ctx, &id, &mut writer, written).await?;
+                    last_checkpoint = Instant::now();
+                }
             }
         }
     }

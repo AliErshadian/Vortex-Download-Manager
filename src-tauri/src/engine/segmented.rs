@@ -449,7 +449,7 @@ async fn fetch_segment(
     let mut writer = SegmentWriter::new(shared, seg.id, start);
     let mut received = 0u64;
     let expected = end - start + 1;
-    let outcome = loop {
+    let outcome = 'outer: loop {
         let chunk = tokio::select! {
             biased;
             _ = halted(halt) => break Ok(SegmentEnd::Halted),
@@ -474,16 +474,25 @@ async fn fetch_segment(
                 "the server sent more data than requested".into(),
             ));
         }
-        let (accepted, done) = {
-            let mut layout = shared.layout();
-            let n = layout.advance(seg.id, chunk.len() as u64);
-            shared.live.set_downloaded(layout.downloaded());
-            (n, layout.get(seg.id).is_none_or(|s| s.is_done()))
-        };
-        writer.push(&chunk[..accepted as usize]).await?;
-        shared.ctx.speed.record(&shared.id, accepted);
-        if done {
-            break Ok(SegmentEnd::Finished);
+        let mut rest = &chunk[..];
+        while !rest.is_empty() {
+            let slice = rest.len().min(shared.ctx.speed.slice_len());
+            tokio::select! {
+                _ = shared.ctx.speed.throttle(slice as u64) => {}
+                _ = halted(halt) => break 'outer Ok(SegmentEnd::Halted),
+            }
+            let (accepted, done) = {
+                let mut layout = shared.layout();
+                let n = layout.advance(seg.id, slice as u64);
+                shared.live.set_downloaded(layout.downloaded());
+                (n, layout.get(seg.id).is_none_or(|s| s.is_done()))
+            };
+            writer.push(&rest[..accepted as usize]).await?;
+            shared.ctx.speed.record(&shared.id, accepted);
+            if done {
+                break 'outer Ok(SegmentEnd::Finished);
+            }
+            rest = &rest[slice..];
         }
     };
     writer.flush().await?;

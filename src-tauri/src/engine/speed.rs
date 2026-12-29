@@ -61,21 +61,90 @@ pub struct SpeedSample {
 /// Tracks per-download throughput and a rolling history of the total.
 pub struct SpeedTracker {
     meters: Mutex<HashMap<String, SpeedMeter>>,
+    total: Mutex<SpeedMeter>,
     history: Mutex<VecDeque<SpeedSample>>,
     limit: AtomicU64,
+    /// Bytes received since the last traffic flush.
+    unflushed: AtomicU64,
+    bucket: Mutex<Bucket>,
+}
+
+/// Token bucket shared by every connection.
+struct Bucket {
+    tokens: f64,
+    updated: Instant,
 }
 
 impl SpeedTracker {
     pub fn new(limit: u64) -> Self {
         Self {
             meters: Mutex::new(HashMap::new()),
+            total: Mutex::new(SpeedMeter::default()),
             history: Mutex::new(VecDeque::with_capacity(HISTORY_LEN)),
             limit: AtomicU64::new(limit),
+            unflushed: AtomicU64::new(0),
+            bucket: Mutex::new(Bucket {
+                tokens: 0.0,
+                updated: Instant::now(),
+            }),
         }
     }
 
     pub fn set_limit(&self, limit: u64) {
+        let mut bucket = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+        bucket.tokens = 0.0;
+        bucket.updated = Instant::now();
         self.limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// Largest piece of a chunk to admit at once under the current limit.
+    pub fn slice_len(&self) -> usize {
+        match self.limit() {
+            0 => usize::MAX,
+            limit => (limit / 32).clamp(4 * 1024, 64 * 1024) as usize,
+        }
+    }
+
+    /// Waits until `bytes` fit within the global speed limit.
+    pub async fn throttle(&self, bytes: u64) {
+        let limit = self.limit();
+        if limit == 0 {
+            return;
+        }
+        let wait = {
+            let mut b = self.bucket.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            let rate = limit as f64;
+            let burst = (rate / 10.0).max(16.0 * 1024.0);
+            b.tokens = (b.tokens + now.duration_since(b.updated).as_secs_f64() * rate).min(burst);
+            b.updated = now;
+            b.tokens -= bytes as f64;
+            if b.tokens < 0.0 {
+                -b.tokens / rate
+            } else {
+                0.0
+            }
+        };
+        if wait > 0.0 {
+            tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        }
+    }
+
+    /// Takes the number of bytes received since the previous call.
+    pub fn take_unflushed(&self) -> u64 {
+        self.unflushed.swap(0, Ordering::Relaxed)
+    }
+
+    pub fn unflushed(&self) -> u64 {
+        self.unflushed.load(Ordering::Relaxed)
+    }
+
+    pub fn restore_unflushed(&self, bytes: u64) {
+        self.unflushed.fetch_add(bytes, Ordering::Relaxed);
+        self.total
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(Instant::now(), bytes);
     }
 
     pub fn limit(&self) -> u64 {
@@ -83,6 +152,11 @@ impl SpeedTracker {
     }
 
     pub fn record(&self, id: &str, bytes: u64) {
+        self.unflushed.fetch_add(bytes, Ordering::Relaxed);
+        self.total
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record(Instant::now(), bytes);
         let mut meters = self.meters.lock().unwrap_or_else(|e| e.into_inner());
         meters
             .entry(id.to_string())
@@ -105,9 +179,18 @@ impl SpeedTracker {
     }
 
     pub fn total(&self) -> u64 {
-        let now = Instant::now();
-        let mut meters = self.meters.lock().unwrap_or_else(|e| e.into_inner());
-        meters.values_mut().map(|m| m.bytes_per_second(now)).sum()
+        if self
+            .meters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+        {
+            return 0;
+        }
+        self.total
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .bytes_per_second(Instant::now())
     }
 
     /// Records the current total in the history and returns the sample.
@@ -159,5 +242,23 @@ mod tests {
             t.sample(i as i64);
         }
         assert_eq!(t.history().len(), HISTORY_LEN);
+    }
+
+    #[tokio::test]
+    async fn throttle_enforces_limit() {
+        let t = std::sync::Arc::new(SpeedTracker::new(1024 * 1024));
+        let start = Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let t = t.clone();
+            set.spawn(async move {
+                for _ in 0..8 {
+                    t.throttle(16 * 1024).await;
+                }
+            });
+        }
+        while set.join_next().await.is_some() {}
+        let secs = start.elapsed().as_secs_f64();
+        assert!((0.9..1.5).contains(&secs), "{secs}");
     }
 }

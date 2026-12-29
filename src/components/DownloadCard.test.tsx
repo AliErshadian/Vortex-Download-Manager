@@ -19,6 +19,8 @@ const download: DownloadView = {
   activeConnections: 0,
   maxConnections: 1,
   segments: [],
+  priority: 0,
+  retryCount: 0,
   categoryId: null,
   errorMessage: null,
   createdAt: 0,
@@ -28,7 +30,7 @@ const download: DownloadView = {
 
 describe("DownloadCard", () => {
   it("shows progress and wires supported actions", () => {
-    const actions = { cancel: vi.fn(), openFile: vi.fn(), openFolder: vi.fn(), pause: vi.fn(), resume: vi.fn() };
+    const actions = { cancel: vi.fn(), openFile: vi.fn(), openFolder: vi.fn(), pause: vi.fn(), resume: vi.fn(), setPriority: vi.fn(), move: vi.fn() };
     render(<DownloadCard download={download} actions={actions} />);
     expect(screen.getByText("50%")).toBeTruthy();
     expect(screen.getByText("0 connections")).toBeTruthy();

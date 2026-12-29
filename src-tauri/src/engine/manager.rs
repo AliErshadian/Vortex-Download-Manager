@@ -1,16 +1,17 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock, watch};
+use tokio::sync::{Mutex, Notify, RwLock, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use super::connection::{ConnectionPool, GLOBAL_CONNECTION_LIMIT};
 use super::downloader::{
     Downloader, LiveProgress, StopSignal, TransferContext, TransferOutcome, TransferPlan, blocking,
-    categorize, run_transfer,
+    categorize, run_transfer, stopped,
 };
 use super::resume::recover_after_restart;
 use super::retry::RetryPolicy;
@@ -20,7 +21,7 @@ use super::speed::{SpeedSample, SpeedTracker, eta_seconds};
 use crate::config::settings::PROXY_PASSWORD_KEY;
 use crate::config::{AppPaths, AppSettings};
 use crate::database::models::{
-    Category, Download, DownloadCounts, DownloadFilter, DownloadStatus, NewDownload,
+    Category, Download, DownloadCounts, DownloadFilter, DownloadStatus, NewDownload, Recurrence,
     ScheduledDownload,
 };
 use crate::database::{self, Repository};
@@ -62,6 +63,8 @@ pub struct DownloadView {
     pub active_connections: u32,
     pub max_connections: i64,
     pub segments: Vec<SegmentView>,
+    pub priority: i64,
+    pub retry_count: i64,
     pub category_id: Option<String>,
     pub error_message: Option<String>,
     pub created_at: i64,
@@ -104,6 +107,7 @@ pub struct ScheduleView {
     pub schedule: ScheduledDownload,
     pub state: ScheduleState,
     pub next_run: Option<i64>,
+    pub download_status: DownloadStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -144,6 +148,60 @@ pub struct AddDownload {
     pub sha256: Option<String>,
     /// Overrides the configured connections per download.
     pub connections: Option<u32>,
+    /// -1 low, 0 normal, 1 high.
+    pub priority: Option<i64>,
+    /// Holds the download until this schedule starts it.
+    pub schedule: Option<ScheduleInput>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleInput {
+    pub start_at: i64,
+    pub stop_at: Option<i64>,
+    pub recurrence: Recurrence,
+}
+
+impl ScheduleInput {
+    fn validate(&self) -> Result<()> {
+        if self.start_at <= 0 {
+            return Err(VortexError::InvalidInput("choose a start time".into()));
+        }
+        if let Some(stop) = self.stop_at {
+            if stop <= self.start_at {
+                return Err(VortexError::InvalidInput(
+                    "the stop time must be after the start time".into(),
+                ));
+            }
+            let span = stop - self.start_at;
+            let limit = match self.recurrence {
+                Recurrence::Once => i64::MAX,
+                Recurrence::Daily => DAY_MS,
+                Recurrence::Weekly => 7 * DAY_MS,
+            };
+            if span >= limit {
+                return Err(VortexError::InvalidInput(
+                    "the window is longer than the repeat interval".into(),
+                ));
+            }
+        }
+        if self.recurrence == Recurrence::Once && self.stop_at.is_some_and(|s| s <= now_ms()) {
+            return Err(VortexError::InvalidInput(
+                "this schedule has already ended".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn check_priority(priority: i64) -> Result<i64> {
+    if (-1..=1).contains(&priority) {
+        Ok(priority)
+    } else {
+        Err(VortexError::InvalidInput(
+            "priority must be low, normal or high".into(),
+        ))
+    }
 }
 
 struct ActiveTransfer {
@@ -162,7 +220,17 @@ struct Runtime {
 }
 
 /// Central owner of engine state. Tauri commands are thin wrappers over it.
-pub struct DownloadManager {
+#[derive(Clone)]
+pub struct DownloadManager(Arc<ManagerState>);
+
+impl std::ops::Deref for DownloadManager {
+    type Target = ManagerState;
+    fn deref(&self) -> &ManagerState {
+        &self.0
+    }
+}
+
+pub struct ManagerState {
     repo: Repository,
     paths: AppPaths,
     runtime: RwLock<Runtime>,
@@ -174,6 +242,12 @@ pub struct DownloadManager {
     /// Serializes add, pause, resume and cancel so state changes cannot race.
     control: Mutex<()>,
     finalize_lock: Arc<Mutex<()>>,
+    wake: Arc<Notify>,
+    closing: AtomicBool,
+    /// Downloads started by the scheduler, paused when their window ends.
+    scheduled: std::sync::Mutex<HashSet<String>>,
+    background: std::sync::Mutex<Option<JoinHandle<()>>>,
+    traffic_lock: Mutex<()>,
 }
 
 impl DownloadManager {
@@ -181,7 +255,7 @@ impl DownloadManager {
         let repo = Repository::new(database::connect(&paths.database).await?);
         recover_after_restart(&repo).await?;
         let settings = AppSettings::load(&repo, &paths.default_download_dir).await?;
-        let manager = Self {
+        let manager = Self(Arc::new(ManagerState {
             repo,
             paths,
             runtime: RwLock::new(Runtime {
@@ -195,7 +269,12 @@ impl DownloadManager {
             transfers: Arc::default(),
             control: Mutex::new(()),
             finalize_lock: Arc::default(),
-        };
+            wake: Arc::default(),
+            closing: AtomicBool::new(false),
+            scheduled: std::sync::Mutex::default(),
+            background: std::sync::Mutex::default(),
+            traffic_lock: Mutex::new(()),
+        }));
         if settings.proxy.is_some() {
             let http = manager
                 .build_client(&settings)
@@ -206,25 +285,108 @@ impl DownloadManager {
                 .ok();
             manager.runtime.write().await.http = http;
         }
-        manager.auto_resume().await;
+        manager.auto_resume().await?;
+        manager.run_scheduler().await;
+        manager.dispatch().await;
+        let weak = Arc::downgrade(&manager.0);
+        let wake = manager.wake.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), wake.notified()).await;
+                let Some(state) = weak.upgrade() else { break };
+                let manager = DownloadManager(state);
+                if manager.closing.load(Ordering::SeqCst) {
+                    break;
+                }
+                manager.flush_traffic().await;
+                manager.run_scheduler().await;
+                manager.dispatch().await;
+            }
+        });
+        *manager.background.lock().unwrap_or_else(|e| e.into_inner()) = Some(task);
         Ok(manager)
     }
 
-    /// Continues downloads that were running when VORTEX last stopped.
-    async fn auto_resume(&self) {
-        let ids = match self.repo.auto_resumable().await {
-            Ok(ids) => ids,
-            Err(err) => {
-                tracing::error!(code = err.code(), "could not load downloads to resume");
-                return;
-            }
-        };
-        for id in ids {
-            match self.resume_download(&id).await {
-                Ok(_) => tracing::info!(%id, "resumed interrupted download"),
-                Err(err) => tracing::warn!(%id, code = err.code(), "could not resume download"),
-            }
+    /// Persists bytes received since the last flush.
+    pub async fn flush_traffic(&self) {
+        let _guard = self.traffic_lock.lock().await;
+        let bytes = self.speed.take_unflushed();
+        if bytes > 0
+            && let Err(err) = self
+                .repo
+                .add_traffic(start_of_day(now_ms()), bytes as i64)
+                .await
+        {
+            self.speed.restore_unflushed(bytes);
+            tracing::warn!(code = err.code(), "could not save traffic statistics");
         }
+    }
+
+    async fn dispatch(&self) {
+        let _control = self.control.lock().await;
+        if let Err(err) = self.dispatch_locked().await {
+            tracing::warn!(code = err.code(), "could not start queued downloads");
+        }
+    }
+
+    /// Starts queued downloads while there is capacity. Caller holds `control`.
+    async fn dispatch_locked(&self) -> Result<()> {
+        if self.closing.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let (limit, retries, http) = {
+            let rt = self.runtime.read().await;
+            let Some(http) = rt.http.clone() else {
+                return Ok(());
+            };
+            (
+                rt.settings.max_concurrent_downloads as usize,
+                rt.settings.max_retries,
+                http,
+            )
+        };
+        let running = self
+            .transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        if running >= limit {
+            return Ok(());
+        }
+        for id in self
+            .repo
+            .next_queued()
+            .await?
+            .into_iter()
+            .take(limit - running)
+        {
+            let download = self.repo.get_download(&id).await?;
+            self.launch(download, http.clone(), RetryPolicy::new(retries))
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Requeues downloads that were running when VORTEX last stopped.
+    async fn auto_resume(&self) -> Result<()> {
+        let now = now_ms();
+        let schedules = self.repo.schedules().await?;
+        for id in self.repo.auto_resumable().await?.into_iter().rev() {
+            if let Some(s) = schedules.iter().find(|s| s.download_id == id && s.enabled) {
+                if !scheduler::in_window(s, now) {
+                    self.repo.set_auto_resume(&id, false).await?;
+                    continue;
+                }
+                self.scheduled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.clone());
+            }
+            self.repo.enqueue_at(&id, "resumed", true).await?;
+            tracing::info!(%id, "requeued interrupted download");
+        }
+        Ok(())
     }
 
     pub fn capabilities(&self) -> EngineCapabilities {
@@ -237,6 +399,16 @@ impl DownloadManager {
 
     /// Pauses running transfers, persisting their progress, then closes the database.
     pub async fn shutdown(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.wake.notify_one();
+        let background = self
+            .background
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(task) = background {
+            let _ = task.await;
+        }
         let _control = self.control.lock().await;
         let ids: Vec<String> = self
             .transfers
@@ -248,6 +420,7 @@ impl DownloadManager {
         for id in ids {
             self.stop_transfer(&id, StopSignal::Pause).await;
         }
+        self.flush_traffic().await;
         self.connections.close();
         self.repo.close().await;
     }
@@ -279,6 +452,8 @@ impl DownloadManager {
             eta_seconds: eta_seconds(downloaded, total, speed),
             active_connections: self.connections.active_for(&d.id),
             max_connections: d.max_connections,
+            priority: d.priority,
+            retry_count: d.retry_count,
             segments,
             speed,
             id: d.id,
@@ -301,7 +476,10 @@ impl DownloadManager {
         let mut views: Vec<DownloadView> = downloads.into_iter().map(|d| self.view(d)).collect();
         let needs = |v: &DownloadView| {
             v.segments.is_empty()
-                && matches!(v.status, DownloadStatus::Paused | DownloadStatus::Failed)
+                && matches!(
+                    v.status,
+                    DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Queued
+                )
         };
         if views.iter().any(needs) {
             let mut stored: HashMap<String, Vec<SegmentView>> = HashMap::new();
@@ -328,6 +506,7 @@ impl DownloadManager {
     }
 
     pub async fn dashboard(&self) -> Result<DashboardSnapshot> {
+        self.flush_traffic().await;
         let today = start_of_day(now_ms());
         let since = today - (STATS_DAYS - 1) * DAY_MS;
         let (counts, recent, active, daily) = tokio::try_join!(
@@ -402,6 +581,10 @@ impl DownloadManager {
 
     /// Validates and inspects a URL, stores the download and starts it.
     pub async fn add_download(&self, input: AddDownload) -> Result<DownloadView> {
+        let priority = check_priority(input.priority.unwrap_or(0))?;
+        if let Some(schedule) = &input.schedule {
+            schedule.validate()?;
+        }
         let connections = match input.connections {
             Some(n) if (1..=32).contains(&n) => n,
             Some(_) => {
@@ -438,7 +621,7 @@ impl DownloadManager {
             .unwrap_or(&plan.remote.filename)
             .to_string();
         let categories = self.repo.categories().await?;
-        let http = self.client().await?;
+        self.client().await?;
 
         let _control = self.control.lock().await;
         let save_dir = dir.to_string_lossy().into_owned();
@@ -466,10 +649,31 @@ impl DownloadManager {
             .into_iter()
             .collect();
         let created = self.repo.create_download(&new, &segments).await?;
-        self.launch(created, http).await
+        if priority != 0 {
+            self.repo.set_priority(&created.id, priority).await?;
+        }
+        if let Some(schedule) = &input.schedule {
+            self.repo
+                .upsert_schedule(
+                    &created.id,
+                    schedule.start_at,
+                    schedule.stop_at,
+                    schedule.recurrence,
+                )
+                .await?;
+            self.repo
+                .set_status(&created.id, DownloadStatus::Paused, "scheduled", None)
+                .await?;
+            self.events.state_changed(ChangeScope::Downloads);
+            self.wake.notify_one();
+        } else {
+            self.dispatch_locked().await?;
+            self.events.state_changed(ChangeScope::Downloads);
+        }
+        Ok(self.view(self.repo.get_download(&created.id).await?))
     }
 
-    async fn launch(&self, download: Download, http: HttpClient) -> Result<DownloadView> {
+    async fn launch(&self, download: Download, http: HttpClient, retry: RetryPolicy) -> Result<()> {
         let id = download.id.clone();
         let download = self
             .repo
@@ -489,14 +693,15 @@ impl DownloadManager {
         ));
         let (stop, stop_rx) = watch::channel(StopSignal::Run);
         let transfers = self.transfers.clone();
+        let wake = self.wake.clone();
         let task_live = live.clone();
-        let task_download = download.clone();
         {
             // Hold the lock while spawning so the task cannot finish before it is registered.
             let mut map = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
             let task = tokio::spawn(async move {
-                let id = task_download.id.clone();
-                let result = run_transfer(&ctx, task_download, &task_live, stop_rx.clone()).await;
+                let id = download.id.clone();
+                let result =
+                    run_with_retries(&ctx, download, &task_live, stop_rx.clone(), retry).await;
                 let settle = match result {
                     Ok(TransferOutcome::Completed | TransferOutcome::Cancelled) => Ok(()),
                     Ok(TransferOutcome::Paused) => ctx
@@ -527,6 +732,7 @@ impl DownloadManager {
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(&id);
                 ctx.events.state_changed(ChangeScope::Downloads);
+                wake.notify_one();
             });
             map.insert(
                 id,
@@ -538,7 +744,7 @@ impl DownloadManager {
             );
         }
         self.events.state_changed(ChangeScope::Downloads);
-        Ok(self.view(download))
+        Ok(())
     }
 
     /// Signals a running transfer and waits until it has stopped.
@@ -561,35 +767,46 @@ impl DownloadManager {
         }
     }
 
+    /// Pauses a running download or takes a queued one out of the queue.
     pub async fn pause_download(&self, id: &str) -> Result<DownloadView> {
         let _control = self.control.lock().await;
         let current = self.repo.get_download(id).await?;
-        if !current.status.is_active() {
+        if !current.status.is_active() && current.status != DownloadStatus::Queued {
             return Err(VortexError::InvalidState(
                 "this download is not running".into(),
             ));
         }
+        self.scheduled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        let updated = self.pause_locked(id).await?;
+        self.dispatch_locked().await?;
+        Ok(self.view(updated))
+    }
+
+    async fn pause_locked(&self, id: &str) -> Result<Download> {
         self.repo.set_auto_resume(id, false).await?;
         self.stop_transfer(id, StopSignal::Pause).await;
         let mut updated = self.repo.get_download(id).await?;
-        if updated.status.is_active() {
+        if updated.status.is_active() || updated.status == DownloadStatus::Queued {
             updated = self
                 .repo
                 .set_status(id, DownloadStatus::Paused, "paused", None)
                 .await?;
             self.events.state_changed(ChangeScope::Downloads);
         }
-        Ok(self.view(updated))
+        Ok(updated)
     }
 
-    /// Continues a paused or failed download.
+    /// Queues a paused or failed download again.
     pub async fn resume_download(&self, id: &str) -> Result<DownloadView> {
-        let http = self.client().await?;
+        self.client().await?;
         let _control = self.control.lock().await;
         let current = self.repo.get_download(id).await?;
         if !matches!(
             current.status,
-            DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Queued
+            DownloadStatus::Paused | DownloadStatus::Failed
         ) {
             return Err(VortexError::InvalidState(
                 "this download cannot be resumed".into(),
@@ -597,7 +814,29 @@ impl DownloadManager {
         }
         // A just-finished task may still be unregistering itself.
         self.stop_transfer(id, StopSignal::Pause).await;
-        self.launch(current, http).await
+        self.scheduled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.repo.enqueue(id, "resumed").await?;
+        self.dispatch_locked().await?;
+        self.events.state_changed(ChangeScope::Downloads);
+        Ok(self.view(self.repo.get_download(id).await?))
+    }
+
+    pub async fn set_priority(&self, id: &str, priority: i64) -> Result<DownloadView> {
+        let priority = check_priority(priority)?;
+        let _control = self.control.lock().await;
+        self.repo.set_priority(id, priority).await?;
+        self.events.state_changed(ChangeScope::Downloads);
+        Ok(self.view(self.repo.get_download(id).await?))
+    }
+
+    pub async fn move_in_queue(&self, id: &str, up: bool) -> Result<()> {
+        let _control = self.control.lock().await;
+        self.repo.move_in_queue(id, up).await?;
+        self.events.state_changed(ChangeScope::Downloads);
+        Ok(())
     }
 
     pub async fn cancel_download(&self, id: &str) -> Result<DownloadView> {
@@ -627,6 +866,11 @@ impl DownloadManager {
         if let Err(err) = blocking(move || remove_temp_file(&dir, &owned_id)).await {
             tracing::warn!(code = err.code(), "could not remove temporary file");
         }
+        self.scheduled
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+        self.dispatch_locked().await?;
         self.events.state_changed(ChangeScope::Downloads);
         Ok(self.view(updated))
     }
@@ -730,17 +974,182 @@ impl DownloadManager {
 
     pub async fn schedules(&self) -> Result<Vec<ScheduleView>> {
         let now = now_ms();
-        Ok(self
-            .repo
+        let mut out = Vec::new();
+        for schedule in self.repo.schedules().await? {
+            let download = self.repo.get_download(&schedule.download_id).await?;
+            let mut state = scheduler::evaluate(&schedule, now);
+            if matches!(
+                download.status,
+                DownloadStatus::Completed | DownloadStatus::Cancelled
+            ) {
+                state = ScheduleState::Expired;
+            } else if state != ScheduleState::Disabled
+                && self
+                    .scheduled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .contains(&download.id)
+                && (download.status.is_active() || download.status == DownloadStatus::Queued)
+            {
+                state = ScheduleState::Running;
+            }
+            out.push(ScheduleView {
+                state,
+                next_run: if state == ScheduleState::Expired {
+                    None
+                } else {
+                    scheduler::next_run(&schedule, now)
+                },
+                download_status: download.status,
+                schedule,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Schedules an unfinished download. It waits paused until the start time.
+    pub async fn schedule_download(
+        &self,
+        id: &str,
+        input: ScheduleInput,
+    ) -> Result<Vec<ScheduleView>> {
+        input.validate()?;
+        {
+            let _control = self.control.lock().await;
+            let current = self.repo.get_download(id).await?;
+            if matches!(
+                current.status,
+                DownloadStatus::Completed | DownloadStatus::Cancelled
+            ) {
+                return Err(VortexError::InvalidState(
+                    "this download has already finished".into(),
+                ));
+            }
+            self.repo
+                .upsert_schedule(id, input.start_at, input.stop_at, input.recurrence)
+                .await?;
+            self.scheduled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+            if current.status.is_active() || current.status == DownloadStatus::Queued {
+                self.pause_locked(id).await?;
+            } else if current.status == DownloadStatus::Failed {
+                self.repo
+                    .set_status(id, DownloadStatus::Paused, "scheduled", None)
+                    .await?;
+            }
+            self.dispatch_locked().await?;
+        }
+        self.run_scheduler().await;
+        self.dispatch().await;
+        self.events.state_changed(ChangeScope::Downloads);
+        self.schedules().await
+    }
+
+    pub async fn set_schedule_enabled(&self, id: &str, enabled: bool) -> Result<Vec<ScheduleView>> {
+        {
+            let _control = self.control.lock().await;
+            let schedule = self.find_schedule(id).await?;
+            self.repo.set_schedule_enabled(id, enabled).await?;
+            if !enabled {
+                self.scheduled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&schedule.download_id);
+            }
+        }
+        self.run_scheduler().await;
+        self.dispatch().await;
+        self.events.state_changed(ChangeScope::Downloads);
+        self.schedules().await
+    }
+
+    pub async fn delete_schedule(&self, id: &str) -> Result<Vec<ScheduleView>> {
+        {
+            let _control = self.control.lock().await;
+            let schedule = self.find_schedule(id).await?;
+            self.repo.delete_schedule(id).await?;
+            self.scheduled
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&schedule.download_id);
+        }
+        self.events.state_changed(ChangeScope::Downloads);
+        self.schedules().await
+    }
+
+    async fn find_schedule(&self, id: &str) -> Result<ScheduledDownload> {
+        self.repo
             .schedules()
             .await?
             .into_iter()
-            .map(|schedule| ScheduleView {
-                state: scheduler::evaluate(&schedule, now),
-                next_run: scheduler::next_run(&schedule, now),
-                schedule,
-            })
-            .collect())
+            .find(|s| s.id == id)
+            .ok_or_else(|| VortexError::NotFound("schedule".into()))
+    }
+
+    /// Starts downloads whose window opened and pauses those whose window closed.
+    pub async fn run_scheduler(&self) {
+        let _control = self.control.lock().await;
+        if self.closing.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Err(err) = self.run_scheduler_locked(now_ms()).await {
+            tracing::warn!(code = err.code(), "scheduler pass failed");
+        }
+    }
+
+    async fn run_scheduler_locked(&self, now: i64) -> Result<()> {
+        let mut changed = false;
+        for schedule in self.repo.schedules().await? {
+            if !schedule.enabled {
+                continue;
+            }
+            let id = &schedule.download_id;
+            let download = self.repo.get_download(id).await?;
+            if matches!(
+                download.status,
+                DownloadStatus::Completed | DownloadStatus::Cancelled
+            ) {
+                self.scheduled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id);
+                continue;
+            }
+            if scheduler::evaluate(&schedule, now) == ScheduleState::Due {
+                self.repo.mark_schedule_run(&schedule.id, now).await?;
+                if matches!(
+                    download.status,
+                    DownloadStatus::Paused | DownloadStatus::Failed
+                ) {
+                    self.stop_transfer(id, StopSignal::Pause).await;
+                    self.repo.enqueue(id, "schedule started").await?;
+                }
+                self.scheduled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id.clone());
+                tracing::info!(%id, "scheduled download started");
+                changed = true;
+            } else if scheduler::window_ended(&schedule, now)
+                && self
+                    .scheduled
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(id)
+            {
+                if download.status.is_active() || download.status == DownloadStatus::Queued {
+                    self.pause_locked(id).await?;
+                    tracing::info!(%id, "scheduled download window ended");
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.events.state_changed(ChangeScope::Downloads);
+        }
+        Ok(())
     }
 
     pub async fn settings(&self) -> Result<SettingsView> {
@@ -759,6 +1168,7 @@ impl DownloadManager {
             settings,
             http: Some(http),
         };
+        self.dispatch().await;
         self.events.state_changed(ChangeScope::Settings);
         self.settings().await
     }
@@ -808,6 +1218,53 @@ impl DownloadManager {
         tracing::info!(storage = ?vault.storage(), "credential vault opened");
         *guard = Some(vault.clone());
         Ok(vault)
+    }
+}
+
+/// Runs a transfer, retrying transient failures with exponential backoff.
+async fn run_with_retries(
+    ctx: &TransferContext,
+    mut download: Download,
+    live: &Arc<LiveProgress>,
+    mut stop: watch::Receiver<StopSignal>,
+    retry: RetryPolicy,
+) -> Result<TransferOutcome> {
+    let id = download.id.clone();
+    let mut attempt = 0;
+    loop {
+        let before = download.downloaded_bytes;
+        let err = match run_transfer(ctx, download, live, stop.clone()).await {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) => err,
+        };
+        if *stop.borrow() != StopSignal::Run || !RetryPolicy::is_retryable(&err) {
+            return Err(err);
+        }
+        download = ctx.repo.get_download(&id).await?;
+        // Substantial progress since the last failure earns a fresh retry budget.
+        if download.downloaded_bytes - before >= 1024 * 1024 {
+            attempt = 0;
+        }
+        if attempt >= retry.max_retries {
+            return Err(err);
+        }
+        let delay = retry.jittered_delay(attempt);
+        attempt += 1;
+        let reason = format!("Retrying ({attempt}/{}) after: {err}", retry.max_retries);
+        tracing::info!(%id, attempt, ?delay, "retrying download");
+        ctx.repo
+            .record_retry(&id, i64::from(attempt), &reason)
+            .await?;
+        ctx.speed.remove(&id);
+        live.reset(
+            download.downloaded_bytes.max(0) as u64,
+            download.total_bytes.map(|t| t.max(0) as u64),
+        );
+        ctx.events.state_changed(ChangeScope::Downloads);
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            signal = stopped(&mut stop) => return Ok(super::downloader::outcome_of(signal)),
+        }
     }
 }
 

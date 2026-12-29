@@ -104,10 +104,10 @@ export function SettingsPage() {
           <Row label="Connections per download" hint="1 to 32">
             <NumberInput value={form.connectionsPerDownload} min={1} max={32} onChange={(v) => set("connectionsPerDownload", v)} />
           </Row>
-          <Row label="Speed limit (KB/s)" hint="0 for unlimited">
+          <Row label="Total speed limit (KB/s)" hint="0 for unlimited">
             <NumberInput value={form.speedLimitKb} min={0} onChange={(v) => set("speedLimitKb", v)} />
           </Row>
-          <Row label="Retries" hint="0 to 20">
+          <Row label="Automatic retries" hint="0 to 20">
             <NumberInput value={form.maxRetries} min={0} max={20} onChange={(v) => set("maxRetries", v)} />
           </Row>
         </div>

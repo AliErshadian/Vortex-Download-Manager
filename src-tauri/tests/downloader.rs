@@ -8,11 +8,18 @@ use std::time::Duration;
 
 use server::{Resource, TestServer};
 use vortex_lib::config::AppPaths;
-use vortex_lib::database::models::{Download, DownloadStatus, SegmentStatus};
-use vortex_lib::engine::manager::{AddDownload, DownloadManager, DownloadProgress, Telemetry};
+use vortex_lib::config::AppSettings;
+use vortex_lib::database::models::{
+    Download, DownloadFilter, DownloadStatus, Recurrence, SegmentStatus,
+};
+use vortex_lib::engine::manager::{
+    AddDownload, DownloadManager, DownloadProgress, ScheduleInput, Telemetry,
+};
+use vortex_lib::engine::scheduler::ScheduleState;
 use vortex_lib::events::{ChangeScope, EventSink};
 use vortex_lib::filesystem::checksum::Sha256Hasher;
 use vortex_lib::filesystem::temp::temp_path;
+use vortex_lib::utils::time::now_ms;
 
 #[derive(Default)]
 struct Recorder {
@@ -96,6 +103,12 @@ impl Fixture {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("download made no progress");
+    }
+
+    async fn configure(&self, f: impl FnOnce(&mut AppSettings)) {
+        let mut settings = self.manager.settings().await.unwrap().settings;
+        f(&mut settings);
+        self.manager.update_settings(settings).await.unwrap();
     }
 
     fn temp(&self, id: &str) -> PathBuf {
@@ -324,6 +337,7 @@ async fn interrupted_connection_fails_and_can_resume() {
     let body = res.body.clone();
     let url = server.add("/i.bin", res);
     let f = Fixture::new().await;
+    f.configure(|s| s.max_retries = 0).await;
     let id = f.add(&url).await;
     let d = f.wait_for(&id, DownloadStatus::Failed).await;
     assert!(d.error_message.is_some());
@@ -815,4 +829,355 @@ async fn uses_configured_connection_count() {
     assert_eq!(view.max_connections, 3);
     f.wait_for(&view.id, DownloadStatus::Completed).await;
     assert!(server.gets().len() >= 3);
+}
+
+// ---- Queue, retries, scheduling and speed limit --------------------------
+
+#[tokio::test]
+async fn queue_respects_limit_and_priority() {
+    let server = TestServer::start().await;
+    let f = Fixture::new().await;
+    f.configure(|s| s.max_concurrent_downloads = 1).await;
+    let first = f.add(&server.add("/q1.bin", slow(4 * MIB))).await;
+    f.wait_progress(&first, 16 * 1024).await;
+
+    let add = |name: &'static str, priority: i64| {
+        let url = server.add(name, Resource::new(64 * 1024));
+        let m = f.manager.clone();
+        async move {
+            m.add_download(AddDownload {
+                url,
+                priority: Some(priority),
+                connections: Some(1),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let low = add("/low.bin", -1).await;
+    let normal = add("/normal.bin", 0).await;
+    let high = add("/high.bin", 1).await;
+    let normal2 = add("/normal2.bin", 0).await;
+    for v in [&low, &normal, &high, &normal2] {
+        assert_eq!(v.status, DownloadStatus::Queued);
+    }
+    f.manager.move_in_queue(&normal2.id, true).await.unwrap();
+    let order: Vec<String> = f
+        .manager
+        .list_downloads(DownloadFilter::Queued)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            high.id.clone(),
+            normal2.id.clone(),
+            normal.id.clone(),
+            low.id.clone()
+        ]
+    );
+
+    f.manager.cancel_download(&first).await.unwrap();
+    for v in [&low, &normal, &high, &normal2] {
+        f.wait_for(&v.id, DownloadStatus::Completed).await;
+    }
+    let paths: Vec<String> = server.gets().into_iter().map(|r| r.path).collect();
+    assert_eq!(
+        paths,
+        [
+            "/q1.bin",
+            "/high.bin",
+            "/normal2.bin",
+            "/normal.bin",
+            "/low.bin"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn raising_the_limit_starts_queued_downloads() {
+    let server = TestServer::start().await;
+    let f = Fixture::new().await;
+    f.configure(|s| s.max_concurrent_downloads = 1).await;
+    let a = f.add(&server.add("/a1.bin", slow(4 * MIB))).await;
+    let b = f.add(&server.add("/b1.bin", slow(4 * MIB))).await;
+    let c = f.add(&server.add("/c1.bin", slow(4 * MIB))).await;
+    assert_eq!(f.get(&b).await.status, DownloadStatus::Queued);
+    f.manager.set_priority(&c, 1).await.unwrap();
+    assert!(f.manager.set_priority(&c, 5).await.is_err());
+    f.configure(|s| s.max_concurrent_downloads = 2).await;
+    f.wait_for(&c, DownloadStatus::Downloading).await;
+    assert_eq!(f.get(&b).await.status, DownloadStatus::Queued);
+    assert_eq!(
+        f.manager.pause_download(&b).await.unwrap().status,
+        DownloadStatus::Paused
+    );
+    f.manager.pause_download(&a).await.unwrap();
+    assert_eq!(f.get(&b).await.status, DownloadStatus::Paused);
+    f.manager.resume_download(&b).await.unwrap();
+    f.wait_for(&b, DownloadStatus::Downloading).await;
+    f.manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn retries_transient_failures_with_backoff() {
+    let server = TestServer::start().await;
+    let res = Resource {
+        fail_gets: 2,
+        ..Resource::new(100_000)
+    };
+    let body = res.body.clone();
+    let url = server.add("/retry.bin", res);
+    let f = Fixture::new().await;
+    f.configure(|s| s.max_retries = 3).await;
+    let started = std::time::Instant::now();
+    let id = f.add(&url).await;
+    let d = f.wait_for(&id, DownloadStatus::Completed).await;
+    assert!(started.elapsed() >= Duration::from_millis(1200));
+    assert_eq!(d.retry_count, 2);
+    assert!(d.error_message.is_none());
+    assert_eq!(server.gets().len(), 3);
+    assert_eq!(
+        std::fs::read(f.downloads().join("retry.bin")).unwrap(),
+        *body
+    );
+}
+
+#[tokio::test]
+async fn gives_up_after_max_retries() {
+    let server = TestServer::start().await;
+    let url = server.add(
+        "/never.bin",
+        Resource {
+            fail_gets: 100,
+            ..Resource::new(1000)
+        },
+    );
+    let f = Fixture::new().await;
+    f.configure(|s| s.max_retries = 1).await;
+    let id = f.add(&url).await;
+    let d = f.wait_for(&id, DownloadStatus::Failed).await;
+    assert_eq!(d.retry_count, 1);
+    assert_eq!(server.gets().len(), 2);
+}
+
+#[tokio::test]
+async fn retry_resumes_interrupted_transfer() {
+    let server = TestServer::start().await;
+    let res = Resource {
+        drop_after: Some(200_000),
+        ..Resource::new(800_000)
+    };
+    let body = res.body.clone();
+    let url = server.add("/drop.bin", res);
+    let f = Fixture::new().await;
+    let id = f.add(&url).await;
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert!(server.gets()[1].range.is_some());
+    assert_eq!(
+        std::fs::read(f.downloads().join("drop.bin")).unwrap(),
+        *body
+    );
+}
+
+#[tokio::test]
+async fn pause_interrupts_retry_wait() {
+    let server = TestServer::start().await;
+    let url = server.add(
+        "/wait.bin",
+        Resource {
+            fail_gets: 100,
+            ..Resource::new(1000)
+        },
+    );
+    let f = Fixture::new().await;
+    let id = f.add(&url).await;
+    for _ in 0..100 {
+        if f.get(&id).await.retry_count > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        f.manager.pause_download(&id).await.unwrap().status,
+        DownloadStatus::Paused
+    );
+}
+
+#[tokio::test]
+async fn scheduled_download_starts_and_stops() {
+    let server = TestServer::start().await;
+    let res = slow(8 * MIB);
+    let body = res.body.clone();
+    let url = server.add("/sched.bin", res);
+    let f = Fixture::new().await;
+    let now = now_ms();
+    let view = f
+        .manager
+        .add_download(AddDownload {
+            url,
+            connections: Some(1),
+            schedule: Some(ScheduleInput {
+                start_at: now + 800,
+                stop_at: Some(now + 2500),
+                recurrence: Recurrence::Once,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(view.status, DownloadStatus::Paused);
+    assert_eq!(
+        f.manager.schedules().await.unwrap()[0].state,
+        ScheduleState::Upcoming
+    );
+    assert!(server.gets().is_empty());
+
+    f.wait_for(&view.id, DownloadStatus::Downloading).await;
+    assert_eq!(
+        f.manager.schedules().await.unwrap()[0].state,
+        ScheduleState::Running
+    );
+    let paused = f.wait_for(&view.id, DownloadStatus::Paused).await;
+    assert!(paused.downloaded_bytes > 0);
+    assert_eq!(
+        f.manager.schedules().await.unwrap()[0].state,
+        ScheduleState::Expired
+    );
+
+    server.update("/sched.bin", |r| r.chunk_delay = Duration::ZERO);
+    f.manager
+        .schedule_download(
+            &view.id,
+            ScheduleInput {
+                start_at: now_ms() - 10,
+                stop_at: None,
+                recurrence: Recurrence::Daily,
+            },
+        )
+        .await
+        .unwrap();
+    f.wait_for(&view.id, DownloadStatus::Completed).await;
+    assert_eq!(
+        std::fs::read(f.downloads().join("sched.bin")).unwrap(),
+        *body
+    );
+}
+
+#[tokio::test]
+async fn disabled_and_deleted_schedules_do_not_run() {
+    let server = TestServer::start().await;
+    let url = server.add("/off.bin", Resource::new(1000));
+    let f = Fixture::new().await;
+    let view = f
+        .manager
+        .add_download(AddDownload {
+            url,
+            schedule: Some(ScheduleInput {
+                start_at: now_ms() + 60_000,
+                stop_at: None,
+                recurrence: Recurrence::Once,
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let sid = f.manager.schedules().await.unwrap()[0].schedule.id.clone();
+    let list = f.manager.set_schedule_enabled(&sid, false).await.unwrap();
+    assert_eq!(list[0].state, ScheduleState::Disabled);
+    assert!(f.manager.delete_schedule(&sid).await.unwrap().is_empty());
+    assert_eq!(f.get(&view.id).await.status, DownloadStatus::Paused);
+    assert!(
+        f.manager
+            .schedule_download(
+                &view.id,
+                ScheduleInput {
+                    start_at: 2000,
+                    stop_at: Some(1000),
+                    recurrence: Recurrence::Once
+                }
+            )
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn speed_limit_throttles_all_connections() {
+    let server = TestServer::start().await;
+    let f = Fixture::new().await;
+    f.configure(|s| s.speed_limit = 512 * 1024).await;
+    let url = server.add("/lim2.bin", Resource::new(4 * MIB));
+    let id = add_with(&f, &url, 4).await;
+    f.wait_for(&id, DownloadStatus::Downloading).await;
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    let p = f
+        .manager
+        .publish_progress()
+        .into_iter()
+        .find(|p| p.id == id)
+        .unwrap();
+    // Two seconds at 512 KiB/s plus buffering slack.
+    assert!(
+        p.downloaded_bytes < 2 * MIB as i64,
+        "{}",
+        p.downloaded_bytes
+    );
+    assert!(p.downloaded_bytes > 256 * 1024, "{}", p.downloaded_bytes);
+    f.configure(|s| s.speed_limit = 0).await;
+    f.wait_for(&id, DownloadStatus::Completed).await;
+}
+
+#[tokio::test]
+async fn traffic_counts_bytes_while_downloading() {
+    let server = TestServer::start().await;
+    let f = Fixture::new().await;
+    let url = server.add("/t.bin", slow(4 * MIB));
+    let id = f.add(&url).await;
+    let p = f.wait_progress(&id, 128 * 1024).await;
+    let snap = f.manager.dashboard().await.unwrap();
+    let today = snap.traffic.last().unwrap().downloaded;
+    assert!(today >= p.downloaded_bytes);
+    assert_eq!(snap.traffic.last().unwrap().uploaded, 0);
+    f.manager.cancel_download(&id).await.unwrap();
+    let total: i64 = f
+        .manager
+        .dashboard()
+        .await
+        .unwrap()
+        .traffic
+        .iter()
+        .map(|t| t.downloaded)
+        .sum();
+    assert!(total >= today);
+    f.manager.shutdown().await;
+    let m = start(f.dir.path(), f.events.clone()).await;
+    let again: i64 = m
+        .dashboard()
+        .await
+        .unwrap()
+        .traffic
+        .iter()
+        .map(|t| t.downloaded)
+        .sum();
+    assert_eq!(again, total);
+}
+
+#[tokio::test]
+async fn interrupted_download_keeps_its_place_after_restart() {
+    let server = TestServer::start().await;
+    let mut f = Fixture::new().await;
+    f.configure(|s| s.max_concurrent_downloads = 1).await;
+    let a = f.add(&server.add("/ra.bin", slow(4 * MIB))).await;
+    let b = f.add(&server.add("/rb.bin", slow(4 * MIB))).await;
+    f.wait_progress(&a, 32 * 1024).await;
+    f.manager.shutdown().await;
+    f.manager = start(f.dir.path(), f.events.clone()).await;
+    f.wait_for(&a, DownloadStatus::Downloading).await;
+    assert_eq!(f.get(&b).await.status, DownloadStatus::Queued);
+    f.manager.shutdown().await;
 }

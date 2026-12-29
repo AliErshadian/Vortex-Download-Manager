@@ -24,6 +24,8 @@ pub struct Resource {
     /// Answer range requests with a range that starts at the wrong offset.
     pub bad_range: bool,
     pub status: u16,
+    /// Answer this many upcoming GET requests with 503.
+    pub fail_gets: usize,
     /// Serve ranges without sending Accept-Ranges.
     pub hide_accept_ranges: bool,
     /// Ignore Range headers even though ranges are advertised.
@@ -47,6 +49,7 @@ impl Resource {
             no_length: false,
             bad_range: false,
             status: 200,
+            fail_gets: 0,
             hide_accept_ranges: false,
             ignore_ranges: false,
             range_etag: None,
@@ -187,6 +190,15 @@ async fn handle(mut socket: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
             .await?;
         return Ok(());
     };
+    if method == "GET" && res.fail_gets > 0 {
+        if let Some(r) = state.lock().unwrap().resources.get_mut(&path) {
+            r.fail_gets = r.fail_gets.saturating_sub(1);
+        }
+        socket
+            .write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        return Ok(());
+    }
     if res.status != 200 {
         let head = format!(
             "HTTP/1.1 {} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

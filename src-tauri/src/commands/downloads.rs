@@ -6,7 +6,9 @@ use tauri_plugin_opener::OpenerExt;
 use super::Manager;
 use crate::database::models::DownloadFilter;
 use crate::engine::downloader::TransferPlan;
-use crate::engine::manager::{AddDownload, DashboardSnapshot, DownloadView, ScheduleView};
+use crate::engine::manager::{
+    AddDownload, DashboardSnapshot, DownloadView, ScheduleInput, ScheduleView,
+};
 use crate::utils::{Result, VortexError};
 
 #[tauri::command]
@@ -69,6 +71,43 @@ pub async fn open_download_folder(app: AppHandle, manager: Manager<'_>, id: Stri
 #[tauri::command]
 pub async fn list_schedules(manager: Manager<'_>) -> Result<Vec<ScheduleView>> {
     manager.schedules().await
+}
+
+#[tauri::command]
+pub async fn set_download_priority(
+    manager: Manager<'_>,
+    id: String,
+    priority: i64,
+) -> Result<DownloadView> {
+    manager.set_priority(&id, priority).await
+}
+
+#[tauri::command]
+pub async fn move_queued_download(manager: Manager<'_>, id: String, up: bool) -> Result<()> {
+    manager.move_in_queue(&id, up).await
+}
+
+#[tauri::command]
+pub async fn schedule_download(
+    manager: Manager<'_>,
+    id: String,
+    schedule: ScheduleInput,
+) -> Result<Vec<ScheduleView>> {
+    manager.schedule_download(&id, schedule).await
+}
+
+#[tauri::command]
+pub async fn set_schedule_enabled(
+    manager: Manager<'_>,
+    id: String,
+    enabled: bool,
+) -> Result<Vec<ScheduleView>> {
+    manager.set_schedule_enabled(&id, enabled).await
+}
+
+#[tauri::command]
+pub async fn delete_schedule(manager: Manager<'_>, id: String) -> Result<Vec<ScheduleView>> {
+    manager.delete_schedule(&id).await
 }
 
 fn open_path(app: &AppHandle, path: &Path) -> Result<()> {

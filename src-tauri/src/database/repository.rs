@@ -451,7 +451,7 @@ impl Repository {
     pub async fn unfinished_segments(&self) -> Result<Vec<DownloadSegment>> {
         Ok(sqlx::query_as::<_, DownloadSegment>(
             "SELECT s.* FROM download_segments s JOIN downloads d ON d.id = s.download_id
-             WHERE d.status IN ('connecting', 'downloading', 'paused', 'failed')
+             WHERE d.status IN ('connecting', 'downloading', 'paused', 'failed', 'queued')
              ORDER BY s.download_id, s.start_byte",
         )
         .fetch_all(&self.pool)
@@ -475,17 +475,158 @@ impl Repository {
         .await?)
     }
 
-    /// Bytes transferred per UTC day since `since`, from history checkpoints.
+    /// Adds received bytes to the traffic total of `day`.
+    pub async fn add_traffic(&self, day: i64, bytes: i64) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO traffic_daily (day, downloaded) VALUES (?, ?)
+             ON CONFLICT(day) DO UPDATE SET downloaded = downloaded + excluded.downloaded",
+        )
+        .bind(day)
+        .bind(bytes)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Bytes transferred per UTC day since `since`.
     pub async fn daily_bytes(&self, since: i64) -> Result<Vec<(i64, i64)>> {
         Ok(sqlx::query_as::<_, (i64, i64)>(
-            "SELECT (created_at / 86400000) * 86400000 AS day, SUM(bytes)
-             FROM download_history
-             WHERE created_at >= ? AND bytes > 0
-             GROUP BY day ORDER BY day",
+            "SELECT day, downloaded FROM traffic_daily WHERE day >= ? ORDER BY day",
         )
         .bind(since)
         .fetch_all(&self.pool)
         .await?)
+    }
+
+    /// Puts a download in the queue at the end of its priority band.
+    pub async fn enqueue(&self, id: &str, event: &str) -> Result<Download> {
+        self.enqueue_at(id, event, false).await
+    }
+
+    /// Puts a download in the queue, optionally ahead of the others.
+    pub async fn enqueue_at(&self, id: &str, event: &str, front: bool) -> Result<Download> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current = fetch_in(&mut tx, id).await?;
+        if current.status == DownloadStatus::Completed {
+            return Err(VortexError::InvalidState(
+                "the download is already complete".into(),
+            ));
+        }
+        sqlx::query("DELETE FROM download_queue WHERE download_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if front {
+            sqlx::query("UPDATE download_queue SET position = position + 1")
+                .execute(&mut *tx)
+                .await?;
+        }
+        sqlx::query(
+            "INSERT INTO download_queue (download_id, position, priority, enqueued_at)
+             VALUES (?, CASE WHEN ? THEN 0 ELSE (SELECT COALESCE(MAX(position) + 1, 0) FROM download_queue) END, ?, ?)",
+        )
+        .bind(id)
+        .bind(front)
+        .bind(current.priority)
+        .bind(now_ms())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE downloads SET retry_count = 0 WHERE id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        if current.status != DownloadStatus::Queued {
+            transition(&mut tx, &current, DownloadStatus::Queued, event, None).await?;
+        }
+        tx.commit().await?;
+        self.get_download(id).await
+    }
+
+    /// Queued downloads in the order they will start.
+    pub async fn next_queued(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT q.download_id FROM download_queue q JOIN downloads d ON d.id = q.download_id
+             WHERE d.status = 'queued' ORDER BY q.priority DESC, q.position ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn set_priority(&self, id: &str, priority: i64) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        fetch_in(&mut tx, id).await?;
+        sqlx::query("UPDATE downloads SET priority = ?, updated_at = ? WHERE id = ?")
+            .bind(priority)
+            .bind(now_ms())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE download_queue SET priority = ? WHERE download_id = ?")
+            .bind(priority)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Swaps a queued download with its neighbour of the same priority.
+    pub async fn move_in_queue(&self, id: &str, up: bool) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let entries = sqlx::query_as::<_, QueueEntry>(
+            "SELECT * FROM download_queue ORDER BY priority DESC, position ASC",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        let index = entries
+            .iter()
+            .position(|e| e.download_id == id)
+            .ok_or_else(|| VortexError::InvalidState("this download is not queued".into()))?;
+        let other = if up {
+            index.checked_sub(1)
+        } else {
+            Some(index + 1)
+        };
+        if let Some(other) = other.and_then(|i| entries.get(i))
+            && other.priority == entries[index].priority
+        {
+            let me = &entries[index];
+            for (entry, pos) in [(me, other.position), (other, me.position)] {
+                sqlx::query("UPDATE download_queue SET position = ? WHERE download_id = ?")
+                    .bind(pos)
+                    .bind(&entry.download_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Records a retry attempt while keeping the download active.
+    pub async fn record_retry(&self, id: &str, attempt: i64, reason: &str) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current = fetch_in(&mut tx, id).await?;
+        sqlx::query("UPDATE downloads SET retry_count = ? WHERE id = ?")
+            .bind(attempt)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        transition(
+            &mut tx,
+            &current,
+            DownloadStatus::Connecting,
+            "retry",
+            Some(reason),
+        )
+        .await?;
+        sqlx::query("UPDATE downloads SET error_message = ? WHERE id = ?")
+            .bind(reason)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     pub async fn history(&self, limit: i64) -> Result<Vec<HistoryEntry>> {
@@ -582,6 +723,68 @@ impl Repository {
         .execute(&self.pool)
         .await?;
         Ok(id)
+    }
+
+    /// Creates or replaces the schedule of a download.
+    pub async fn upsert_schedule(
+        &self,
+        download_id: &str,
+        start_at: i64,
+        stop_at: Option<i64>,
+        recurrence: Recurrence,
+    ) -> Result<String> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM scheduled_downloads WHERE download_id = ?")
+            .bind(download_id)
+            .execute(&mut *tx)
+            .await?;
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO scheduled_downloads (id, download_id, start_at, stop_at, recurrence, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(download_id)
+        .bind(start_at)
+        .bind(stop_at)
+        .bind(recurrence)
+        .bind(now_ms())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(id)
+    }
+
+    pub async fn set_schedule_enabled(&self, id: &str, enabled: bool) -> Result<()> {
+        let r = sqlx::query("UPDATE scheduled_downloads SET enabled = ? WHERE id = ?")
+            .bind(enabled)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if r.rows_affected() == 0 {
+            return Err(VortexError::NotFound("schedule".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn mark_schedule_run(&self, id: &str, at: i64) -> Result<()> {
+        sqlx::query("UPDATE scheduled_downloads SET last_run_at = ? WHERE id = ?")
+            .bind(at)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_schedule(&self, id: &str) -> Result<()> {
+        let r = sqlx::query("DELETE FROM scheduled_downloads WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        if r.rows_affected() == 0 {
+            return Err(VortexError::NotFound("schedule".into()));
+        }
+        Ok(())
     }
 
     pub async fn schedules(&self) -> Result<Vec<ScheduledDownload>> {
@@ -813,6 +1016,13 @@ async fn transition(
             .await?;
     }
 
+    if status != DownloadStatus::Queued {
+        sqlx::query("DELETE FROM download_queue WHERE download_id = ?")
+            .bind(&current.id)
+            .execute(&mut **tx)
+            .await?;
+    }
+
     if status.is_terminal() {
         sqlx::query("UPDATE downloads SET auto_resume = 0 WHERE id = ?")
             .bind(&current.id)
@@ -925,8 +1135,11 @@ mod tests {
             .unwrap();
         assert!(d.completed_at.is_some());
         assert!(repo.queue().await.unwrap().is_empty());
-        let daily = repo.daily_bytes(0).await.unwrap();
-        assert_eq!(daily.iter().map(|d| d.1).sum::<i64>(), 100);
+        let history = repo.history(20).await.unwrap();
+        assert_eq!(history.iter().map(|h| h.bytes).sum::<i64>(), 100);
+        repo.add_traffic(0, 60).await.unwrap();
+        repo.add_traffic(0, 40).await.unwrap();
+        assert_eq!(repo.daily_bytes(0).await.unwrap(), vec![(0, 100)]);
         assert!(
             repo.set_status("a", DownloadStatus::Cancelled, "cancelled", None)
                 .await

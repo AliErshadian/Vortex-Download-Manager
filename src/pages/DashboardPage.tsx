@@ -1,3 +1,4 @@
+import { useEffect } from "react";
 import { Activity, ArrowDown, ArrowUp, Download, Gauge, HardDrive, Inbox, List } from "lucide-react";
 import { DownloadCard } from "@/components/DownloadCard";
 import { FileIcon } from "@/components/FileIcon";
@@ -19,11 +20,22 @@ export function DashboardPage() {
   const navigate = useAppStore((s) => s.navigate);
   const progress = useAppStore((s) => s.progress);
   const actions = useDownloadActions();
+  const transferring = (dashboard?.counts.active ?? 0) > 0;
+
+  // Keep the traffic totals current while data is arriving.
+  useEffect(() => {
+    if (!transferring) return;
+    const t = setInterval(() => void reload(), 3000);
+    return () => clearInterval(t);
+  }, [transferring, reload]);
 
   if (!dashboard) return error ? <ErrorBanner message={error} onRetry={() => void reload()} /> : <Loading />;
 
-  const { counts, traffic } = dashboard;
+  const { counts } = dashboard;
   const liveDelta = dashboard.active.reduce((sum, d) => sum + (withProgress(d, progress[d.id]).downloadedBytes - d.downloadedBytes), 0);
+  const traffic = dashboard.traffic.map((t, i, all) =>
+    i === all.length - 1 ? { ...t, downloaded: t.downloaded + Math.max(0, liveDelta) } : t,
+  );
   const categoryOf = (id: string | null) => categories.find((c) => c.id === id);
   const peak = history.reduce((m, s) => Math.max(m, s.download), 0);
   const weekDown = traffic.reduce((sum, t) => sum + t.downloaded, 0);
@@ -48,7 +60,7 @@ export function DashboardPage() {
         >
           <SpeedChart samples={history} />
         </Panel>
-        <Panel title="Upload / Download" subtitle="Traffic over the last 7 days">
+        <Panel title="Upload / Download" subtitle="Network traffic over the last 7 days">
           <div className="mb-4 grid grid-cols-2 gap-3">
             <TrafficStat icon={ArrowDown} label="Downloaded" value={weekDown} color="#8b7cff" />
             <TrafficStat icon={ArrowUp} label="Uploaded" value={weekUp} color="#22d3ee" />

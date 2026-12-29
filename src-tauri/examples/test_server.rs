@@ -22,5 +22,11 @@ async fn main() {
         };
         println!("{}", server.add(&format!("/{name}"), res));
     }
+    let flaky = Resource {
+        chunk_delay: Duration::from_millis(20),
+        fail_gets: 2,
+        ..Resource::new(8 * 1024 * 1024)
+    };
+    println!("{}", server.add("/flaky-installer.iso", flaky));
     std::future::pending::<()>().await;
 }

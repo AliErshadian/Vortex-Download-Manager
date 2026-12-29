@@ -1,4 +1,4 @@
-import { Clock, ExternalLink, FolderOpen, Gauge, Network, Pause, Play, X } from "lucide-react";
+import { ChevronDown, ChevronUp, Clock, Flag, ExternalLink, FolderOpen, Gauge, Network, Pause, Play, X } from "lucide-react";
 import type { DownloadActions } from "@/hooks/useDownloadActions";
 import { formatBytes, formatDuration, formatSpeed } from "@/services/format";
 import type { Category, DownloadView, SegmentView } from "@/types";
@@ -13,7 +13,8 @@ interface Props {
 
 export function DownloadCard({ download: d, category, actions }: Props) {
   const running = d.status === "downloading" || d.status === "connecting";
-  const resumable = d.status === "paused" || d.status === "failed" || d.status === "queued";
+  const queued = d.status === "queued";
+  const resumable = d.status === "paused" || d.status === "failed";
   const finished = d.status === "completed" || d.status === "cancelled";
   const pct = d.progress == null ? "—" : `${Math.round(d.progress * 100)}%`;
 
@@ -45,9 +46,9 @@ export function DownloadCard({ download: d, category, actions }: Props) {
           ) : (
             <button
               className="icon-btn"
-              disabled={!running}
+              disabled={!running && !queued}
               onClick={() => actions.pause(d.id)}
-              title="Pause"
+              title={queued ? "Remove from queue" : "Pause"}
               aria-label="Pause"
             >
               <Pause className="size-4" />
@@ -97,7 +98,36 @@ export function DownloadCard({ download: d, category, actions }: Props) {
           value={`${d.activeConnections} ${d.activeConnections === 1 ? "connection" : "connections"}${d.segments.length > 1 ? ` · ${d.segments.length} segments` : ""}`}
         />
       </dl>
-      {d.errorMessage && <p className="mt-2 text-xs text-danger">{d.errorMessage}</p>}
+      {(queued || resumable) && (
+        <div className="mt-3 flex items-center gap-2 border-t border-line pt-2.5 text-xs text-muted">
+          <Flag className="size-3.5 text-faint" />
+          <label className="flex items-center gap-2">
+            Priority
+            <select
+              className="rounded-md border border-line bg-canvas px-1.5 py-0.5 text-xs text-ink outline-none"
+              value={d.priority}
+              onChange={(e) => actions.setPriority(d.id, Number(e.target.value))}
+            >
+              <option value={1}>High</option>
+              <option value={0}>Normal</option>
+              <option value={-1}>Low</option>
+            </select>
+          </label>
+          {queued && (
+            <span className="ml-auto flex">
+              <button className="icon-btn size-6" onClick={() => actions.move(d.id, true)} title="Move up" aria-label="Move up">
+                <ChevronUp className="size-4" />
+              </button>
+              <button className="icon-btn size-6" onClick={() => actions.move(d.id, false)} title="Move down" aria-label="Move down">
+                <ChevronDown className="size-4" />
+              </button>
+            </span>
+          )}
+        </div>
+      )}
+      {d.errorMessage && (
+        <p className={`mt-2 text-xs ${running ? "text-warning" : "text-danger"}`}>{d.errorMessage}</p>
+      )}
     </article>
   );
 }

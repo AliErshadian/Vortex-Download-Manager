@@ -9,6 +9,7 @@ pub enum ScheduleState {
     Disabled,
     Upcoming,
     Due,
+    Running,
     Expired,
 }
 
@@ -40,6 +41,35 @@ pub fn evaluate(schedule: &ScheduledDownload, now: i64) -> ScheduleState {
         (true, Recurrence::Once) => ScheduleState::Expired,
         (true, _) => ScheduleState::Upcoming,
     }
+}
+
+/// Whether the window that the scheduler last opened has now closed.
+pub fn window_ended(schedule: &ScheduledDownload, now: i64) -> bool {
+    let (Some(stop), Some(ran)) = (schedule.stop_at, schedule.last_run_at) else {
+        return false;
+    };
+    if !schedule.enabled || ran < schedule.start_at {
+        return false;
+    }
+    let occurrence = match period(schedule.recurrence) {
+        Some(p) => schedule.start_at + (ran - schedule.start_at) / p * p,
+        None => schedule.start_at,
+    };
+    now >= occurrence + (stop - schedule.start_at)
+}
+
+/// Whether `now` falls inside one of the schedule's windows.
+pub fn in_window(schedule: &ScheduledDownload, now: i64) -> bool {
+    if !schedule.enabled || now < schedule.start_at {
+        return false;
+    }
+    let occurrence = match period(schedule.recurrence) {
+        Some(p) => schedule.start_at + (now - schedule.start_at) / p * p,
+        None => schedule.start_at,
+    };
+    schedule
+        .stop_at
+        .is_none_or(|stop| now < occurrence + (stop - schedule.start_at))
 }
 
 /// Next start time at or after `now`.
@@ -84,5 +114,14 @@ mod tests {
         assert_eq!(evaluate(&daily, 2500), ScheduleState::Upcoming);
         assert_eq!(evaluate(&daily, DAY_MS + 1500), ScheduleState::Due);
         assert_eq!(next_run(&daily, 2500), Some(DAY_MS + 1000));
+
+        let ran = ScheduledDownload {
+            last_run_at: Some(1200),
+            ..s(Recurrence::Daily)
+        };
+        assert!(!window_ended(&ran, 1500));
+        assert!(window_ended(&ran, 2000));
+        assert!(in_window(&ran, DAY_MS + 1500));
+        assert!(!in_window(&ran, DAY_MS + 2500));
     }
 }

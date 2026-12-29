@@ -5,6 +5,7 @@ import { formatBytes } from "@/services/format";
 import { useAppStore } from "@/store/appStore";
 import type { TransferPlan } from "@/types";
 import { FileIcon } from "./FileIcon";
+import { defaultDraft, draftToInput, ScheduleFields, type ScheduleDraft } from "./ScheduleFields";
 import { ErrorBanner } from "./ui";
 
 export function AddDownloadDialog({ onClose }: { onClose: () => void }) {
@@ -15,6 +16,8 @@ export function AddDownloadDialog({ onClose }: { onClose: () => void }) {
   const [saveDir, setSaveDir] = useState("");
   const [sha256, setSha256] = useState("");
   const [connections, setConnections] = useState("");
+  const [priority, setPriority] = useState(0);
+  const [schedule, setSchedule] = useState<ScheduleDraft | null>(null);
   const [plan, setPlan] = useState<TransferPlan | null>(null);
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
@@ -63,8 +66,16 @@ export function AddDownloadDialog({ onClose }: { onClose: () => void }) {
         saveDir: saveDir.trim() || null,
         sha256: sha256.trim() || null,
         connections: connections ? Number(connections) : null,
+        priority,
+        schedule: schedule ? draftToInput(schedule) : null,
       });
-      notify(`Started downloading ${created.filename}`);
+      notify(
+        schedule
+          ? `Scheduled ${created.filename}`
+          : created.status === "queued"
+            ? `Queued ${created.filename}`
+            : `Started downloading ${created.filename}`,
+      );
       onClose();
     } catch (err) {
       setError(errorMessage(err));
@@ -82,7 +93,7 @@ export function AddDownloadDialog({ onClose }: { onClose: () => void }) {
         aria-modal="true"
         aria-labelledby="add-title"
         onSubmit={submit}
-        className="panel max-h-[85vh] w-full max-w-lg animate-fade-in overflow-y-auto p-6"
+        className="panel max-h-[85vh] w-full max-w-2xl animate-fade-in overflow-y-auto p-6"
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between">
@@ -159,6 +170,26 @@ export function AddDownloadDialog({ onClose }: { onClose: () => void }) {
                 />
               </label>
             </div>
+            <div className="flex flex-wrap items-center gap-4">
+              <label className="flex items-center gap-2">
+                <span className="label">Priority</span>
+                <select className="input w-32" value={priority} onChange={(e) => setPriority(Number(e.target.value))}>
+                  <option value={1}>High</option>
+                  <option value={0}>Normal</option>
+                  <option value={-1}>Low</option>
+                </select>
+              </label>
+              <label className="flex cursor-pointer items-center gap-2 text-xs text-muted">
+                <input
+                  type="checkbox"
+                  className="size-4 accent-accent"
+                  checked={schedule != null}
+                  onChange={(e) => setSchedule(e.target.checked ? defaultDraft() : null)}
+                />
+                Schedule for later
+              </label>
+            </div>
+            {schedule && <ScheduleFields value={schedule} onChange={setSchedule} />}
           </div>
         )}
 
@@ -168,7 +199,7 @@ export function AddDownloadDialog({ onClose }: { onClose: () => void }) {
           </button>
           <button className="btn-primary" disabled={busy || !url.trim()}>
             {busy ? <LoaderCircle className="size-4 animate-spin" /> : <Download className="size-4" />}
-            Download
+            {schedule ? "Schedule" : "Download"}
           </button>
         </div>
       </form>

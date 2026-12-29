@@ -90,6 +90,7 @@ pub struct Download {
     pub started_at: Option<i64>,
     pub completed_at: Option<i64>,
     pub auto_resume: bool,
+    pub priority: i64,
 }
 
 #[derive(Debug, Clone)]

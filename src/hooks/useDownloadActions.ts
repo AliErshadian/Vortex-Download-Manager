@@ -8,6 +8,8 @@ export interface DownloadActions {
   openFolder: (id: string) => void;
   pause: (id: string) => void;
   resume: (id: string) => void;
+  setPriority: (id: string, priority: number) => void;
+  move: (id: string, up: boolean) => void;
 }
 
 export function useDownloadActions(): DownloadActions {
@@ -20,6 +22,8 @@ export function useDownloadActions(): DownloadActions {
       resume: (id) => run(api.resumeDownload(id)),
       openFile: (id) => run(api.openFile(id)),
       openFolder: (id) => run(api.openFolder(id)),
+      setPriority: (id, priority) => run(api.setPriority(id, priority)),
+      move: (id, up) => run(api.moveInQueue(id, up)),
     };
   }, [notify]);
 }

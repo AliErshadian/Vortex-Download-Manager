@@ -2,7 +2,7 @@
 
 VORTEX is a cross-platform desktop download manager built with Tauri 2, Rust and React.
 
-This repository currently contains **Phases 1 to 3**: the project architecture, SQLite persistence, the dashboard, and a segmented downloader with live progress, pause, resume, cancel and automatic resume after restart.
+This repository currently contains **Phases 1 to 4**: the project architecture, SQLite persistence, the dashboard, a segmented downloader with pause, resume and cancel, a priority queue, automatic retries, scheduling and a global speed limit.
 
 ## Requirements
 

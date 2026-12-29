@@ -25,7 +25,7 @@ The Rust backend owns networking, downloads, scheduling, persistence and file op
 
 ## Transfers
 
-Each download runs as one Tokio task (`engine/downloader.rs`). `add_download` validates and inspects the URL, stores the download and starts it immediately.
+Each download runs as one Tokio task (`engine/downloader.rs`). `add_download` validates and inspects the URL, stores the download and puts it in the queue.
 
 ### Segmented transfers
 
@@ -48,25 +48,33 @@ Otherwise the download uses a single connection.
 - Once a second, and whenever a transfer stops, written data is flushed to disk and the segment offsets are saved in one SQLite transaction.
 - Pause stops the transfer and keeps the temporary file. Cancel stops it and deletes the file.
 - Resume continues each segment from its saved offset. If the server no longer serves ranges or the file changed, the download starts over.
-- Downloads that were running when VORTEX closed or crashed resume automatically on the next start. Downloads the user paused stay paused.
+- Downloads that were running when VORTEX closed or crashed go back to the front of the queue on the next start. Downloads the user paused stay paused.
 - A failed transfer keeps its partial file, and the user can resume it.
 - On completion the length is checked, the SHA-256 is computed and compared with an optional expected value, and the file is renamed into place without overwriting an existing file.
 - Add, pause, resume and cancel are serialized by one lock in `DownloadManager`.
 
-The queue runner, automatic retries, scheduling and speed limiting are later phases. Those settings are stored but not yet applied to transfers.
+### Queue, retries, scheduling and speed limit
+
+A background task in `DownloadManager` runs every second and whenever a transfer ends.
+
+- **Queue.** At most the configured number of downloads run at once. Waiting downloads start by priority (high, normal, low) and then by position, which the user can reorder.
+- **Retries.** Network errors and transient HTTP statuses are retried with jittered exponential backoff, continuing from the saved progress. After 1 MiB of new progress the retry budget resets. Pause and cancel interrupt the wait.
+- **Scheduling.** A download can have one schedule with a start time, an optional stop time and once, daily or weekly repetition. The download waits paused, is queued when the window opens and is paused again when it closes. Resuming a download by hand takes it out of the scheduler's control.
+- **Speed limit.** All connections share one token bucket. Incoming data is admitted in small slices so the limit holds from the start.
+- **Traffic.** Every received byte is counted and saved per UTC day in `traffic_daily`. VORTEX does not upload, so upload traffic stays at zero.
 
 ## Persistence
 
 SQLite runs in WAL mode with foreign keys enabled. Migrations in `src-tauri/src/database/migrations` are embedded at compile time and applied on startup.
 
-Tables: `downloads`, `download_segments`, `download_categories`, `download_history`, `application_settings`, `scheduled_downloads`, `download_queue`.
+Tables: `downloads`, `download_segments`, `download_categories`, `download_history`, `application_settings`, `scheduled_downloads`, `download_queue` and `traffic_daily`.
 
 - Creating a download inserts its segments, queue entry and history entry in one transaction.
 - Status changes and their history entries are written in one transaction.
 - Progress checkpoints update the download and its segment together.
 - Write transactions use `BEGIN IMMEDIATE` so concurrent transfers do not fail on lock upgrades.
 - On startup, downloads left in `connecting` or `downloading` are moved to `paused`.
-- `download_history` records the bytes transferred since the previous transition, which feeds the daily traffic chart.
+- `download_history` records status changes and the bytes transferred since the previous one.
 - Timestamps are Unix milliseconds.
 
 The built-in categories are configuration. No downloads are seeded.

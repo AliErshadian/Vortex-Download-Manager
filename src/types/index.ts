@@ -32,6 +32,8 @@ export interface DownloadView {
   activeConnections: number;
   maxConnections: number;
   segments: SegmentView[];
+  priority: number;
+  retryCount: number;
   categoryId: string | null;
   errorMessage: string | null;
   createdAt: number;
@@ -56,6 +58,16 @@ export interface AddDownload {
   saveDir: string | null;
   sha256: string | null;
   connections: number | null;
+  priority: number | null;
+  schedule: ScheduleInput | null;
+}
+
+export type Recurrence = "once" | "daily" | "weekly";
+
+export interface ScheduleInput {
+  startAt: number;
+  stopAt: number | null;
+  recurrence: Recurrence;
 }
 
 export interface DownloadCounts {
@@ -125,12 +137,13 @@ export interface ScheduleView {
   filename: string;
   startAt: number;
   stopAt: number | null;
-  recurrence: "once" | "daily" | "weekly";
+  recurrence: Recurrence;
   enabled: boolean;
   lastRunAt: number | null;
   createdAt: number;
-  state: "disabled" | "upcoming" | "due" | "expired";
+  state: "disabled" | "upcoming" | "due" | "running" | "expired";
   nextRun: number | null;
+  downloadStatus: DownloadStatus;
 }
 
 export interface ProxyConfig {

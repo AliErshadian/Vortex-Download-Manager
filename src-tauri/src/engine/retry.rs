@@ -25,6 +25,13 @@ impl RetryPolicy {
         self.base_delay.saturating_mul(factor).min(self.max_delay)
     }
 
+    /// Backoff with up to 20% random jitter so retries do not align.
+    pub fn jittered_delay(&self, attempt: u32) -> Duration {
+        let base = self.delay(attempt);
+        let r = (uuid::Uuid::new_v4().as_u128() % 1000) as f64 / 1000.0;
+        base.mul_f64(0.8 + 0.2 * r)
+    }
+
     pub fn is_retryable(error: &VortexError) -> bool {
         match error {
             VortexError::Network(_) => true,
