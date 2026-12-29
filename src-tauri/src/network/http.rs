@@ -121,7 +121,35 @@ impl HttpClient {
         let response = self.send(Method::HEAD, url, headers).await?;
         let status = response.status();
         if status.is_success() {
-            return Ok(metadata_from(&response));
+            let mut meta = metadata_from(&response);
+            // Some servers support ranges without advertising it.
+            if !response.headers().contains_key(header::ACCEPT_RANGES)
+                && meta.total_bytes.is_some_and(|t| t > 0)
+                && (meta.etag.is_some() || meta.last_modified.is_some())
+            {
+                let mut ranged = headers.clone();
+                ranged.insert(header::RANGE, header::HeaderValue::from_static("bytes=0-0"));
+                ranged.insert(
+                    header::ACCEPT_ENCODING,
+                    header::HeaderValue::from_static("identity"),
+                );
+                if let Ok(probe) = self.send(Method::GET, url, &ranged).await
+                    && probe.status() == StatusCode::PARTIAL_CONTENT
+                    && let Some(total) = meta.total_bytes
+                    && super::headers::validate_range_response(
+                        probe.headers(),
+                        0,
+                        0,
+                        total,
+                        meta.etag.as_deref(),
+                        meta.last_modified.as_deref(),
+                    )
+                    .is_ok()
+                {
+                    meta.accept_ranges = true;
+                }
+            }
+            return Ok(meta);
         }
         if !matches!(status.as_u16(), 400 | 403 | 404 | 405 | 501) {
             return Err(VortexError::HttpStatus(status.as_u16()));

@@ -1,4 +1,4 @@
-//! Download engine: single-connection transfers, planning, connection
+//! Download engine: single and segmented transfers, planning, connection
 //! accounting, speed measurement, retry and resume policy, schedule
 //! evaluation and crash recovery.
 
@@ -9,4 +9,5 @@ pub mod resume;
 pub mod retry;
 pub mod scheduler;
 pub mod segment;
+pub mod segmented;
 pub mod speed;

@@ -69,19 +69,70 @@ pub fn content_disposition_filename(value: &str) -> Option<String> {
     plain
 }
 
+/// Strictly checks a 206 response against the requested range.
+pub fn validate_range_response(
+    headers: &HeaderMap,
+    start: u64,
+    end: u64,
+    total: u64,
+    etag: Option<&str>,
+    last_modified: Option<&str>,
+) -> Result<()> {
+    use reqwest::header;
+    let invalid = |why: &str| VortexError::InvalidRange(why.to_string());
+    let get = |name: header::HeaderName| headers.get(name).and_then(|v| v.to_str().ok());
+    if get(header::CONTENT_ENCODING).is_some_and(|e| !e.eq_ignore_ascii_case("identity")) {
+        return Err(invalid("encoded response"));
+    }
+    if get(header::CONTENT_TYPE).is_some_and(|t| t.to_ascii_lowercase().starts_with("multipart/")) {
+        return Err(invalid("multipart response"));
+    }
+    let (got_start, got_end, got_total) = get(header::CONTENT_RANGE)
+        .and_then(parse_content_range)
+        .ok_or_else(|| invalid("missing or malformed Content-Range"))?;
+    if got_total != Some(total) {
+        return Err(invalid("file size changed"));
+    }
+    if got_start != start || got_end != end {
+        return Err(invalid("unexpected byte range"));
+    }
+    if let Some(len) = get(header::CONTENT_LENGTH)
+        && len.parse::<u64>().ok() != Some(end - start + 1)
+    {
+        return Err(invalid("Content-Length does not match Content-Range"));
+    }
+    if let (Some(want), Some(got)) = (etag, get(header::ETAG))
+        && want != got
+    {
+        return Err(invalid("ETag changed"));
+    }
+    if etag.is_none_or(|e| e.starts_with("W/"))
+        && let (Some(want), Some(got)) = (last_modified, get(header::LAST_MODIFIED))
+        && want != got
+    {
+        return Err(invalid("Last-Modified changed"));
+    }
+    Ok(())
+}
+
 /// Parses `bytes start-end/total` into (start, end, total).
 pub fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
     let rest = value.trim().strip_prefix("bytes ")?;
     let (range, total) = rest.split_once('/')?;
     let (start, end) = range.split_once('-')?;
-    let (start, end): (u64, u64) = (start.parse().ok()?, end.parse().ok()?);
+    let num = |v: &str| {
+        (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| v.parse::<u64>().ok())
+            .flatten()
+    };
+    let (start, end) = (num(start)?, num(end)?);
     if end < start {
         return None;
     }
     let total = if total == "*" {
         None
     } else {
-        Some(total.parse().ok()?)
+        Some(num(total)?)
     };
     if total.is_some_and(|t| end >= t) {
         return None;
@@ -137,6 +188,30 @@ mod tests {
         assert_eq!(parse_content_range("bytes 5-9/*"), Some((5, 9, None)));
         assert_eq!(parse_content_range("bytes 9-5/100"), None);
         assert_eq!(parse_content_range("bytes 0-100/100"), None);
+    }
+
+    #[test]
+    fn validates_range_responses() {
+        use reqwest::header;
+        let make = |range: &str, len: &str, etag: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_RANGE, HeaderValue::from_str(range).unwrap());
+            h.insert(header::CONTENT_LENGTH, HeaderValue::from_str(len).unwrap());
+            h.insert(header::ETAG, HeaderValue::from_str(etag).unwrap());
+            h
+        };
+        let check = |h: &HeaderMap| validate_range_response(h, 10, 19, 100, Some("\"a\""), None);
+        assert!(check(&make("bytes 10-19/100", "10", "\"a\"")).is_ok());
+        assert!(check(&make("bytes 11-19/100", "9", "\"a\"")).is_err());
+        assert!(check(&make("bytes 10-18/100", "9", "\"a\"")).is_err());
+        assert!(check(&make("bytes 10-19/101", "10", "\"a\"")).is_err());
+        assert!(check(&make("bytes 10-19/*", "10", "\"a\"")).is_err());
+        assert!(check(&make("bytes 10-19/100", "11", "\"a\"")).is_err());
+        assert!(check(&make("bytes 10-19/100", "10", "\"b\"")).is_err());
+        assert!(check(&make("bytes +10-19/100", "10", "\"a\"")).is_err());
+        let mut h = make("bytes 10-19/100", "10", "\"a\"");
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        assert!(check(&h).is_err());
     }
 
     #[test]

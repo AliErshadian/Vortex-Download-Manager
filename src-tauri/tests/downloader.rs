@@ -56,6 +56,7 @@ impl Fixture {
         self.manager
             .add_download(AddDownload {
                 url: url.into(),
+                connections: Some(1),
                 ..Default::default()
             })
             .await
@@ -133,6 +134,7 @@ async fn downloads_and_verifies_a_file() {
         .add_download(AddDownload {
             url,
             sha256: Some(sha(&body)),
+            connections: Some(1),
             ..Default::default()
         })
         .await
@@ -339,7 +341,7 @@ async fn interrupted_connection_fails_and_can_resume() {
 }
 
 #[tokio::test]
-async fn resumes_after_application_restart() {
+async fn resumes_automatically_after_restart() {
     let server = TestServer::start().await;
     let res = slow(2 * 1024 * 1024);
     let body = res.body.clone();
@@ -349,15 +351,25 @@ async fn resumes_after_application_restart() {
     f.wait_progress(&id, 64 * 1024).await;
     f.manager.shutdown().await;
 
-    f.manager = start(f.dir.path(), f.events.clone()).await;
-    let d = f.get(&id).await;
-    assert_eq!(d.status, DownloadStatus::Paused);
-    assert!(d.downloaded_bytes > 0);
     server.update("/s.bin", |r| r.chunk_delay = Duration::ZERO);
-    f.manager.resume_download(&id).await.unwrap();
+    f.manager = start(f.dir.path(), f.events.clone()).await;
     f.wait_for(&id, DownloadStatus::Completed).await;
     assert!(server.gets()[1].range.is_some());
     assert_eq!(std::fs::read(f.downloads().join("s.bin")).unwrap(), *body);
+}
+
+#[tokio::test]
+async fn user_paused_downloads_stay_paused_after_restart() {
+    let server = TestServer::start().await;
+    let url = server.add("/p.bin", slow(2 * 1024 * 1024));
+    let mut f = Fixture::new().await;
+    let id = f.add(&url).await;
+    f.wait_progress(&id, 64 * 1024).await;
+    f.manager.pause_download(&id).await.unwrap();
+    f.manager.shutdown().await;
+    f.manager = start(f.dir.path(), f.events.clone()).await;
+    assert_eq!(f.get(&id).await.status, DownloadStatus::Paused);
+    assert_eq!(server.gets().len(), 1);
 }
 
 #[tokio::test]
@@ -370,6 +382,7 @@ async fn checksum_mismatch_fails_without_final_file() {
         .add_download(AddDownload {
             url,
             sha256: Some("0".repeat(64)),
+            connections: Some(1),
             ..Default::default()
         })
         .await
@@ -390,6 +403,7 @@ async fn rejects_bad_input_and_http_errors() {
     assert!(
         add(AddDownload {
             url: "file:///etc/passwd".into(),
+            connections: Some(1),
             ..Default::default()
         })
         .await
@@ -398,6 +412,7 @@ async fn rejects_bad_input_and_http_errors() {
     assert!(
         add(AddDownload {
             url: server.url("/missing"),
+            connections: Some(1),
             ..Default::default()
         })
         .await
@@ -408,6 +423,7 @@ async fn rejects_bad_input_and_http_errors() {
         add(AddDownload {
             url: url.clone(),
             sha256: Some("nope".into()),
+            connections: Some(1),
             ..Default::default()
         })
         .await
@@ -417,6 +433,7 @@ async fn rejects_bad_input_and_http_errors() {
         add(AddDownload {
             url,
             save_dir: Some("relative/dir".into()),
+            connections: Some(1),
             ..Default::default()
         })
         .await
@@ -433,6 +450,7 @@ async fn custom_names_are_sanitized_and_unique() {
     let input = AddDownload {
         url,
         filename: Some("../../evil.bin".into()),
+        connections: Some(1),
         ..Default::default()
     };
     let a = f.manager.add_download(input.clone()).await.unwrap();
@@ -463,6 +481,7 @@ async fn write_failure_marks_download_failed() {
         .add_download(AddDownload {
             url,
             save_dir: Some(locked.to_string_lossy().into_owned()),
+            connections: Some(1),
             ..Default::default()
         })
         .await
@@ -471,4 +490,329 @@ async fn write_failure_marks_download_failed() {
     let d = f.wait_for(&id, DownloadStatus::Failed).await;
     assert!(d.error_message.unwrap().contains("file system"));
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+// ---- Segmented downloads ------------------------------------------------
+
+const MIB: usize = 1024 * 1024;
+
+async fn add_with(f: &Fixture, url: &str, connections: u32) -> String {
+    f.manager
+        .add_download(AddDownload {
+            url: url.into(),
+            connections: Some(connections),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .id
+}
+
+fn range_of(r: &server::Request) -> (usize, usize) {
+    let spec = r
+        .range
+        .as_deref()
+        .expect("range request")
+        .strip_prefix("bytes=")
+        .unwrap();
+    let (a, b) = spec.split_once('-').unwrap();
+    (a.parse().unwrap(), b.parse().unwrap())
+}
+
+#[tokio::test]
+async fn segmented_download_uses_parallel_connections() {
+    let server = TestServer::start().await;
+    let res = Resource {
+        chunk_delay: Duration::from_millis(2),
+        ..Resource::new(8 * MIB + 123)
+    };
+    let body = res.body.clone();
+    let url = server.add("/seg.bin", res);
+    let f = Fixture::new().await;
+    let id = add_with(&f, &url, 4).await;
+    let live = f.wait_progress(&id, 256 * 1024).await;
+    assert!(live.segments.len() >= 2);
+    let d = f.wait_for(&id, DownloadStatus::Completed).await;
+    assert_eq!(d.sha256_actual.as_deref(), Some(sha(&body).as_str()));
+    assert_eq!(std::fs::read(f.downloads().join("seg.bin")).unwrap(), *body);
+    let mut ranges: Vec<_> = server.gets().iter().map(range_of).collect();
+    ranges.sort();
+    assert_eq!(ranges.len(), 4);
+    assert_eq!(ranges[0].0, 0);
+    for pair in ranges.windows(2) {
+        assert_eq!(pair[0].1 + 1, pair[1].0);
+    }
+    assert_eq!(ranges[3].1, body.len() - 1);
+    assert!(server.peak_parallel() >= 2);
+    let segs = f.manager.repository().segments(&id).await.unwrap();
+    assert!(segs.iter().all(|s| s.status == SegmentStatus::Completed));
+}
+
+#[tokio::test]
+async fn idle_connections_take_over_slow_segments() {
+    let server = TestServer::start().await;
+    let res = Resource {
+        slow_start_delay: Duration::from_millis(20),
+        ..Resource::new(8 * MIB)
+    };
+    let body = res.body.clone();
+    let url = server.add("/dyn.bin", res);
+    let f = Fixture::new().await;
+    let id = add_with(&f, &url, 2).await;
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert!(server.gets().len() > 2, "expected a segment to be split");
+    assert_eq!(std::fs::read(f.downloads().join("dyn.bin")).unwrap(), *body);
+}
+
+#[tokio::test]
+async fn segmented_pause_and_resume() {
+    let server = TestServer::start().await;
+    let res = slow(8 * MIB);
+    let body = res.body.clone();
+    let url = server.add("/sp.bin", res);
+    let f = Fixture::new().await;
+    let id = add_with(&f, &url, 4).await;
+    f.wait_progress(&id, 512 * 1024).await;
+    let paused = f.manager.pause_download(&id).await.unwrap();
+    assert_eq!(paused.status, DownloadStatus::Paused);
+    let segs = f.manager.repository().segments(&id).await.unwrap();
+    assert_eq!(segs.len(), 4);
+    assert_eq!(
+        segs.iter().map(|s| s.downloaded_bytes).sum::<i64>(),
+        paused.downloaded_bytes
+    );
+    let before = server.gets().len();
+
+    server.update("/sp.bin", |r| r.chunk_delay = Duration::ZERO);
+    f.manager.resume_download(&id).await.unwrap();
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    let resumed: Vec<usize> = server.gets()[before..]
+        .iter()
+        .map(|r| range_of(r).0)
+        .collect();
+    for s in &segs {
+        assert!(resumed.contains(&((s.start_byte + s.downloaded_bytes) as usize)));
+    }
+    assert_eq!(std::fs::read(f.downloads().join("sp.bin")).unwrap(), *body);
+}
+
+#[tokio::test]
+async fn segmented_download_resumes_after_restart() {
+    let server = TestServer::start().await;
+    let res = slow(8 * MIB);
+    let body = res.body.clone();
+    let url = server.add("/sr.bin", res);
+    let mut f = Fixture::new().await;
+    let id = add_with(&f, &url, 4).await;
+    f.wait_progress(&id, 512 * 1024).await;
+    f.manager.shutdown().await;
+    server.update("/sr.bin", |r| r.chunk_delay = Duration::ZERO);
+    let before = server.gets().len();
+    f.manager = start(f.dir.path(), f.events.clone()).await;
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert!(server.gets()[before..].iter().all(|r| range_of(r).0 > 0));
+    assert_eq!(std::fs::read(f.downloads().join("sr.bin")).unwrap(), *body);
+}
+
+#[tokio::test]
+async fn resumes_after_a_crash() {
+    let server = TestServer::start().await;
+    let res = slow(8 * MIB);
+    let body = res.body.clone();
+    let url = server.add("/crash.bin", res);
+    let mut f = Fixture::new().await;
+    let id = add_with(&f, &url, 4).await;
+    f.wait_progress(&id, 256 * 1024).await;
+    f.manager.shutdown().await;
+    // Simulate a crash: the row is still marked as downloading.
+    let db = vortex_lib::database::connect(&f.dir.path().join("data/vortex.db"))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE downloads SET status = 'downloading' WHERE id = ?")
+        .bind(&id)
+        .execute(&db)
+        .await
+        .unwrap();
+    db.close().await;
+    server.update("/crash.bin", |r| r.chunk_delay = Duration::ZERO);
+    f.manager = start(f.dir.path(), f.events.clone()).await;
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert_eq!(
+        std::fs::read(f.downloads().join("crash.bin")).unwrap(),
+        *body
+    );
+}
+
+#[tokio::test]
+async fn does_not_segment_unsafe_resources() {
+    let server = TestServer::start().await;
+    let f = Fixture::new().await;
+    let cases = [
+        (
+            "/norange.bin",
+            Resource {
+                ranges: false,
+                ..Resource::new(4 * MIB)
+            },
+        ),
+        (
+            "/noetag.bin",
+            Resource {
+                etag: None,
+                ..Resource::new(4 * MIB)
+            },
+        ),
+        (
+            "/weak.bin",
+            Resource {
+                etag: Some("W/\"x\"".into()),
+                ..Resource::new(4 * MIB)
+            },
+        ),
+        ("/small.bin", Resource::new(MIB)),
+    ];
+    for (path, res) in cases {
+        let body = res.body.clone();
+        let url = server.add(path, res);
+        let id = add_with(&f, &url, 8).await;
+        f.wait_for(&id, DownloadStatus::Completed).await;
+        let gets: Vec<_> = server
+            .gets()
+            .into_iter()
+            .filter(|r| r.path == path)
+            .collect();
+        assert_eq!(gets.len(), 1, "{path}");
+        assert!(gets[0].range.is_none(), "{path}");
+        assert_eq!(
+            std::fs::read(f.downloads().join(&path[1..])).unwrap(),
+            *body
+        );
+    }
+}
+
+#[tokio::test]
+async fn falls_back_when_ranges_are_ignored() {
+    let server = TestServer::start().await;
+    let res = Resource {
+        ignore_ranges: true,
+        ..Resource::new(4 * MIB)
+    };
+    let body = res.body.clone();
+    let url = server.add("/ign.bin", res);
+    let f = Fixture::new().await;
+    let id = add_with(&f, &url, 4).await;
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert!(server.gets().last().unwrap().range.is_none());
+    assert_eq!(std::fs::read(f.downloads().join("ign.bin")).unwrap(), *body);
+}
+
+#[tokio::test]
+async fn detects_unadvertised_range_support() {
+    let server = TestServer::start().await;
+    let res = Resource {
+        hide_accept_ranges: true,
+        ..Resource::new(4 * MIB)
+    };
+    let body = res.body.clone();
+    let url = server.add("/hid.bin", res);
+    let f = Fixture::new().await;
+    let plan = f.manager.inspect_url(&url).await.unwrap();
+    assert!(plan.remote.accept_ranges);
+    assert_eq!(plan.segments.len(), 4);
+    let id = add_with(&f, &url, 4).await;
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert_eq!(std::fs::read(f.downloads().join("hid.bin")).unwrap(), *body);
+}
+
+#[tokio::test]
+async fn rejects_bad_segment_responses_on_resume() {
+    for mode in ["range", "etag"] {
+        let server = TestServer::start().await;
+        let res = slow(8 * MIB);
+        let body = res.body.clone();
+        let url = server.add("/bad.bin", res);
+        let f = Fixture::new().await;
+        let id = add_with(&f, &url, 4).await;
+        f.wait_progress(&id, 256 * 1024).await;
+        f.manager.pause_download(&id).await.unwrap();
+        server.update("/bad.bin", |r| {
+            r.chunk_delay = Duration::ZERO;
+            if mode == "range" {
+                r.bad_range = true;
+            } else {
+                r.range_etag = Some("\"other\"".into());
+            }
+        });
+        f.manager.resume_download(&id).await.unwrap();
+        let d = f.wait_for(&id, DownloadStatus::Failed).await;
+        assert_eq!(d.downloaded_bytes, 0, "{mode}");
+        assert!(!f.downloads().join("bad.bin").exists());
+        server.update("/bad.bin", |r| {
+            r.bad_range = false;
+            r.range_etag = None;
+        });
+        f.manager.resume_download(&id).await.unwrap();
+        f.wait_for(&id, DownloadStatus::Completed).await;
+        assert_eq!(std::fs::read(f.downloads().join("bad.bin")).unwrap(), *body);
+    }
+}
+
+#[tokio::test]
+async fn adapts_to_server_connection_limits() {
+    let server = TestServer::start().await;
+    let res = Resource {
+        max_parallel: Some(2),
+        chunk_delay: Duration::from_millis(1),
+        ..Resource::new(8 * MIB)
+    };
+    let body = res.body.clone();
+    let url = server.add("/lim.bin", res);
+    let f = Fixture::new().await;
+    let id = add_with(&f, &url, 8).await;
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert!(server.peak_parallel() <= 2);
+    assert_eq!(std::fs::read(f.downloads().join("lim.bin")).unwrap(), *body);
+}
+
+#[tokio::test]
+async fn cancels_segmented_download() {
+    let server = TestServer::start().await;
+    let url = server.add("/sc.bin", slow(8 * MIB));
+    let f = Fixture::new().await;
+    let id = add_with(&f, &url, 4).await;
+    f.wait_progress(&id, 256 * 1024).await;
+    f.manager.cancel_download(&id).await.unwrap();
+    assert!(!f.temp(&id).exists());
+    assert_eq!(f.manager.tick().active_connections, 0);
+    assert!(
+        f.manager
+            .add_download(AddDownload {
+                url,
+                connections: Some(64),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn uses_configured_connection_count() {
+    let server = TestServer::start().await;
+    let url = server.add("/cfg.bin", Resource::new(8 * MIB));
+    let f = Fixture::new().await;
+    let mut settings = f.manager.settings().await.unwrap().settings;
+    settings.connections_per_download = 3;
+    f.manager.update_settings(settings).await.unwrap();
+    let view = f
+        .manager
+        .add_download(AddDownload {
+            url,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(view.max_connections, 3);
+    f.wait_for(&view.id, DownloadStatus::Completed).await;
+    assert!(server.gets().len() >= 3);
 }

@@ -12,8 +12,8 @@ use server::{Resource, TestServer};
 async fn main() {
     let server = TestServer::bind("127.0.0.1:8765").await;
     for (name, mb, delay) in [
-        ("sample-archive.zip", 40, 8),
-        ("demo-video.mp4", 60, 10),
+        ("sample-archive.zip", 96, 50),
+        ("demo-video.mp4", 128, 50),
         ("manual.pdf", 4, 20),
     ] {
         let res = Resource {

@@ -25,19 +25,35 @@ The Rust backend owns networking, downloads, scheduling, persistence and file op
 
 ## Transfers
 
-Each download runs as one Tokio task using a single HTTP connection (`engine/downloader.rs`).
+Each download runs as one Tokio task (`engine/downloader.rs`). `add_download` validates and inspects the URL, stores the download and starts it immediately.
 
-- `add_download` validates and inspects the URL, stores the download and starts it immediately.
-- The body is streamed through a 256 KiB buffer into a temporary file beside the destination.
-- Once a second, and whenever a transfer stops, the file is flushed to disk and the offset is saved in SQLite. The database therefore never records bytes that are not durable.
-- Pause stops the stream and keeps the temporary file. Cancel stops the stream and deletes it.
-- Resume sends `Range` and `If-Range`. A `206` response must continue at the saved offset with the same size and ETag. A `200` response, or a server without range support or a validator, restarts from the beginning.
+### Segmented transfers
+
+A download is split across connections (`engine/segmented.rs`) only when all of these hold:
+
+- more than one connection is allowed, from the settings or the per-download override;
+- the size is known and at least 2 MiB;
+- the server supports byte ranges, confirmed with a real range request;
+- the resource has a strong ETag or a Last-Modified value to tie the segments together.
+
+Otherwise the download uses a single connection.
+
+- Each connection claims a segment. A connection that finishes early takes over half of the largest remaining segment.
+- If the server answers 429 or 503 to an extra connection, that connection steps aside and the others finish the work.
+- Every range response must be `206` with exactly the requested `Content-Range`, the expected total size, a matching `Content-Length` and the same validator.
+- Segments are written at their final offsets in a preallocated temporary file. Before the file is moved into place, VORTEX checks that the segments cover the whole file without gaps or overlaps and that all of them are complete.
+
+### Progress and recovery
+
+- Once a second, and whenever a transfer stops, written data is flushed to disk and the segment offsets are saved in one SQLite transaction.
+- Pause stops the transfer and keeps the temporary file. Cancel stops it and deletes the file.
+- Resume continues each segment from its saved offset. If the server no longer serves ranges or the file changed, the download starts over.
+- Downloads that were running when VORTEX closed or crashed resume automatically on the next start. Downloads the user paused stay paused.
 - A failed transfer keeps its partial file, and the user can resume it.
 - On completion the length is checked, the SHA-256 is computed and compared with an optional expected value, and the file is renamed into place without overwriting an existing file.
 - Add, pause, resume and cancel are serialized by one lock in `DownloadManager`.
-- Closing the app pauses running transfers. They stay paused after a restart until the user resumes them.
 
-Segmentation, the queue runner, automatic retries, scheduling and speed limiting are later phases. The related settings are stored but not yet applied to transfers.
+The queue runner, automatic retries, scheduling and speed limiting are later phases. Those settings are stored but not yet applied to transfers.
 
 ## Persistence
 

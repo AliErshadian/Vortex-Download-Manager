@@ -17,6 +17,8 @@ const download: DownloadView = {
   speed: 0,
   etaSeconds: null,
   activeConnections: 0,
+  maxConnections: 1,
+  segments: [],
   categoryId: null,
   errorMessage: null,
   createdAt: 0,

@@ -15,6 +15,7 @@ use super::downloader::{
 use super::resume::recover_after_restart;
 use super::retry::RetryPolicy;
 use super::scheduler::{self, ScheduleState};
+use super::segment::SegmentView;
 use super::speed::{SpeedSample, SpeedTracker, eta_seconds};
 use crate::config::settings::PROXY_PASSWORD_KEY;
 use crate::config::{AppPaths, AppSettings};
@@ -59,6 +60,8 @@ pub struct DownloadView {
     pub speed: u64,
     pub eta_seconds: Option<u64>,
     pub active_connections: u32,
+    pub max_connections: i64,
+    pub segments: Vec<SegmentView>,
     pub category_id: Option<String>,
     pub error_message: Option<String>,
     pub created_at: i64,
@@ -129,6 +132,7 @@ pub struct DownloadProgress {
     pub speed: u64,
     pub eta_seconds: Option<u64>,
     pub active_connections: u32,
+    pub segments: Vec<SegmentView>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -138,6 +142,8 @@ pub struct AddDownload {
     pub filename: Option<String>,
     pub save_dir: Option<String>,
     pub sha256: Option<String>,
+    /// Overrides the configured connections per download.
+    pub connections: Option<u32>,
 }
 
 struct ActiveTransfer {
@@ -200,7 +206,25 @@ impl DownloadManager {
                 .ok();
             manager.runtime.write().await.http = http;
         }
+        manager.auto_resume().await;
         Ok(manager)
+    }
+
+    /// Continues downloads that were running when VORTEX last stopped.
+    async fn auto_resume(&self) {
+        let ids = match self.repo.auto_resumable().await {
+            Ok(ids) => ids,
+            Err(err) => {
+                tracing::error!(code = err.code(), "could not load downloads to resume");
+                return;
+            }
+        };
+        for id in ids {
+            match self.resume_download(&id).await {
+                Ok(_) => tracing::info!(%id, "resumed interrupted download"),
+                Err(err) => tracing::warn!(%id, code = err.code(), "could not resume download"),
+            }
+        }
     }
 
     pub fn capabilities(&self) -> EngineCapabilities {
@@ -229,6 +253,7 @@ impl DownloadManager {
     }
 
     fn view(&self, mut d: Download) -> DownloadView {
+        let mut segments = Vec::new();
         if d.status.is_active()
             && let Some(t) = self
                 .transfers
@@ -238,6 +263,7 @@ impl DownloadManager {
         {
             d.downloaded_bytes = t.live.downloaded() as i64;
             d.total_bytes = t.live.total().map(|v| v as i64);
+            segments = t.live.segments();
         }
         let speed = if d.status.is_active() {
             self.speed.speed_of(&d.id)
@@ -252,6 +278,8 @@ impl DownloadManager {
                 .map(|t| (downloaded as f64 / t as f64).min(1.0)),
             eta_seconds: eta_seconds(downloaded, total, speed),
             active_connections: self.connections.active_for(&d.id),
+            max_connections: d.max_connections,
+            segments,
             speed,
             id: d.id,
             url: d.url,
@@ -268,14 +296,35 @@ impl DownloadManager {
         }
     }
 
+    /// Builds views, attaching stored segment layouts to stopped downloads.
+    async fn views(&self, downloads: Vec<Download>) -> Result<Vec<DownloadView>> {
+        let mut views: Vec<DownloadView> = downloads.into_iter().map(|d| self.view(d)).collect();
+        let needs = |v: &DownloadView| {
+            v.segments.is_empty()
+                && matches!(v.status, DownloadStatus::Paused | DownloadStatus::Failed)
+        };
+        if views.iter().any(needs) {
+            let mut stored: HashMap<String, Vec<SegmentView>> = HashMap::new();
+            for s in self.repo.unfinished_segments().await? {
+                stored.entry(s.download_id).or_default().push(SegmentView {
+                    start: s.start_byte.max(0) as u64,
+                    end: s.end_byte.max(0) as u64,
+                    downloaded: s.downloaded_bytes.max(0) as u64,
+                    active: false,
+                });
+            }
+            for v in views.iter_mut().filter(|v| needs(v)) {
+                if let Some(segs) = stored.remove(&v.id).filter(|s| s.len() > 1) {
+                    v.segments = segs;
+                }
+            }
+        }
+        Ok(views)
+    }
+
     pub async fn list_downloads(&self, filter: DownloadFilter) -> Result<Vec<DownloadView>> {
-        Ok(self
-            .repo
-            .list_downloads(filter, LIST_LIMIT)
-            .await?
-            .into_iter()
-            .map(|d| self.view(d))
-            .collect())
+        self.views(self.repo.list_downloads(filter, LIST_LIMIT).await?)
+            .await
     }
 
     pub async fn dashboard(&self) -> Result<DashboardSnapshot> {
@@ -303,7 +352,7 @@ impl DownloadManager {
             speed_history: self.speed.history(),
             traffic,
             recent: recent.into_iter().map(|d| self.view(d)).collect(),
-            active: active.into_iter().map(|d| self.view(d)).collect(),
+            active: self.views(active).await?,
             capabilities: self.capabilities(),
         })
     }
@@ -335,8 +384,7 @@ impl DownloadManager {
             connections: &self.connections,
             // Interactive inspection keeps retries short.
             retry: RetryPolicy::new(settings.max_retries.min(2)),
-            // Phase 2 transfers use a single connection.
-            max_segments: 1,
+            max_segments: settings.connections_per_download,
         };
         downloader
             .plan(url, &BTreeMap::new(), &dir, &categories)
@@ -354,6 +402,15 @@ impl DownloadManager {
 
     /// Validates and inspects a URL, stores the download and starts it.
     pub async fn add_download(&self, input: AddDownload) -> Result<DownloadView> {
+        let connections = match input.connections {
+            Some(n) if (1..=32).contains(&n) => n,
+            Some(_) => {
+                return Err(VortexError::InvalidInput(
+                    "connections must be between 1 and 32".into(),
+                ));
+            }
+            None => self.runtime.read().await.settings.connections_per_download,
+        };
         let sha256 = match input.sha256.as_deref().map(str::trim) {
             Some(v) if !v.is_empty() => Some(normalize_sha256(v)?),
             _ => None,
@@ -401,7 +458,7 @@ impl DownloadManager {
             last_modified: plan.remote.last_modified,
             accept_ranges: plan.remote.accept_ranges,
             sha256_expected: sha256,
-            max_connections: 1,
+            max_connections: i64::from(connections),
         };
         let segments: Vec<(i64, i64)> = total
             .filter(|t| *t > 0)
@@ -512,6 +569,7 @@ impl DownloadManager {
                 "this download is not running".into(),
             ));
         }
+        self.repo.set_auto_resume(id, false).await?;
         self.stop_transfer(id, StopSignal::Pause).await;
         let mut updated = self.repo.get_download(id).await?;
         if updated.status.is_active() {
@@ -594,6 +652,7 @@ impl DownloadManager {
                     speed,
                     eta_seconds: eta_seconds(downloaded, total, speed),
                     active_connections: self.connections.active_for(id),
+                    segments: t.live.segments(),
                 }
             })
             .collect();

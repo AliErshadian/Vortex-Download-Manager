@@ -14,7 +14,8 @@ use tokio::sync::{Mutex, watch};
 use super::connection::ConnectionPool;
 use super::resume::{ResumeDecision, decide_resume, supports_resume};
 use super::retry::RetryPolicy;
-use super::segment::{ByteRange, plan_segments};
+use super::segment::{ByteRange, Layout, SegmentView, plan_segments};
+use super::segmented::{SegmentedStart, can_segment, run_segmented};
 use super::speed::SpeedTracker;
 use crate::database::Repository;
 use crate::database::models::{Category, Download, TransferMetadata};
@@ -25,7 +26,7 @@ use crate::filesystem::paths::{unique_filename, validate_download_dir};
 use crate::filesystem::temp::{
     create_temp_file, finalize_temp_file, open_temp_file, remove_temp_file,
 };
-use crate::network::headers::{build_headers, parse_content_range};
+use crate::network::headers::{build_headers, validate_range_response};
 use crate::network::http::{HttpClient, RemoteMetadata, metadata_from, network_error};
 use crate::security::url_policy::validate_download_url;
 use crate::utils::{Result, VortexError};
@@ -71,9 +72,10 @@ impl Downloader<'_> {
             .map(Path::new)
             .unwrap_or(save_dir);
         let filename = unique_filename(dir, &remote.filename)?;
+        let segmentable = can_segment(&remote, self.max_segments);
         let segments = remote
             .total_bytes
-            .map(|total| plan_segments(total, self.max_segments, remote.accept_ranges))
+            .map(|total| plan_segments(total, self.max_segments, segmentable))
             .unwrap_or_default();
         Ok(TransferPlan {
             url: url.to_string(),
@@ -115,6 +117,7 @@ pub enum StopSignal {
 pub struct LiveProgress {
     downloaded: AtomicU64,
     total: AtomicU64,
+    layout: std::sync::Mutex<Option<Arc<std::sync::Mutex<Layout>>>>,
 }
 
 impl LiveProgress {
@@ -122,6 +125,7 @@ impl LiveProgress {
         let live = Self {
             downloaded: AtomicU64::new(downloaded),
             total: AtomicU64::new(UNKNOWN),
+            layout: std::sync::Mutex::new(None),
         };
         live.set_total(total);
         live
@@ -135,11 +139,26 @@ impl LiveProgress {
         Some(self.total.load(Ordering::Relaxed)).filter(|t| *t != UNKNOWN)
     }
 
-    fn set_downloaded(&self, value: u64) {
+    pub fn segments(&self) -> Vec<SegmentView> {
+        let layout = self
+            .layout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        layout
+            .map(|l| l.lock().unwrap_or_else(|e| e.into_inner()).views())
+            .unwrap_or_default()
+    }
+
+    pub(super) fn attach_layout(&self, layout: Arc<std::sync::Mutex<Layout>>) {
+        *self.layout.lock().unwrap_or_else(|e| e.into_inner()) = Some(layout);
+    }
+
+    pub(super) fn set_downloaded(&self, value: u64) {
         self.downloaded.store(value, Ordering::Relaxed);
     }
 
-    fn set_total(&self, value: Option<u64>) {
+    pub(super) fn set_total(&self, value: Option<u64>) {
         self.total
             .store(value.unwrap_or(UNKNOWN), Ordering::Relaxed);
     }
@@ -168,7 +187,7 @@ pub enum TransferOutcome {
 pub async fn run_transfer(
     ctx: &TransferContext,
     download: Download,
-    live: &LiveProgress,
+    live: &Arc<LiveProgress>,
     mut stop: watch::Receiver<StopSignal>,
 ) -> Result<TransferOutcome> {
     let id = download.id.clone();
@@ -187,6 +206,53 @@ pub async fn run_transfer(
         move || open_temp_file(&dir, &id)
     })
     .await?;
+    let remote = stored_metadata(&download);
+    let connections = download.max_connections.clamp(1, 32) as u32;
+    let stored_segments = ctx.repo.segments(&id).await?;
+    let mut existing = existing;
+
+    if let (Some(total), true) = (stored_total, can_segment(&remote, connections)) {
+        let resume = match existing.take() {
+            Some((path, file)) if stored > 0 => {
+                let len = file.metadata()?.len();
+                match Layout::restore(total, &stored_segments) {
+                    Ok(layout)
+                        if layout.downloaded() == stored
+                            && layout.segments().iter().all(|s| s.pos <= len) =>
+                    {
+                        Some((layout, path, file))
+                    }
+                    _ => {
+                        tracing::warn!(%id, "discarding inconsistent partial download");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        match run_segmented(
+            ctx,
+            &download,
+            &dir,
+            &url,
+            remote.clone(),
+            resume,
+            live,
+            &mut stop,
+        )
+        .await?
+        {
+            SegmentedStart::Done(outcome) => return Ok(outcome),
+            SegmentedStart::Fallback => {
+                tracing::info!(%id, "server declined range requests; using one connection");
+            }
+        }
+    } else if stored_segments.len() > 1 && stored > 0 {
+        // A segmented partial file cannot continue as a single stream.
+        existing = None;
+        ctx.repo.reset_progress(&id).await?;
+    }
+
     let mut offset = 0;
     let mut validator = None;
     let mut partial = None;
@@ -194,8 +260,7 @@ pub async fn run_transfer(
         let len = file.metadata()?.len();
         let candidate = stored.min(len);
         if candidate > 0
-            && let ResumeDecision::Resume { if_range } =
-                decide_resume(&download, &stored_metadata(&download))
+            && let ResumeDecision::Resume { if_range } = decide_resume(&download, &remote)
         {
             offset = candidate;
             validator = Some(if_range);
@@ -265,7 +330,7 @@ pub async fn run_transfer(
             remote.total_bytes
         }
         StatusCode::PARTIAL_CONTENT if offset > 0 => {
-            let total = match validate_partial(&response, &download, &remote, offset) {
+            let total = match validate_partial(&response, &download, offset) {
                 Ok(total) => total,
                 Err(err) => {
                     ctx.repo.checkpoint_stream(&id, 0).await?;
@@ -395,36 +460,20 @@ fn stored_metadata(d: &Download) -> RemoteMetadata {
 }
 
 /// Checks that a 206 response continues exactly where the partial file ends.
-fn validate_partial(
-    response: &Response,
-    stored: &Download,
-    remote: &RemoteMetadata,
-    offset: u64,
-) -> Result<u64> {
-    let invalid = |why: &str| VortexError::Network(format!("invalid resume response: {why}"));
-    let (start, end, total) = response
-        .headers()
-        .get(header::CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(parse_content_range)
-        .ok_or_else(|| invalid("missing Content-Range"))?;
-    let total = total.ok_or_else(|| invalid("unknown total size"))?;
-    if start != offset || end + 1 != total {
-        return Err(invalid("unexpected byte range"));
-    }
-    if stored.total_bytes != Some(total as i64) {
-        return Err(invalid("file size changed"));
-    }
-    if let (Some(old), Some(new)) = (&stored.etag, &remote.etag)
-        && old != new
-    {
-        return Err(invalid("ETag changed"));
-    }
-    if let Some(len) = response.content_length()
-        && len != total - offset
-    {
-        return Err(invalid("Content-Length does not match Content-Range"));
-    }
+fn validate_partial(response: &Response, stored: &Download, offset: u64) -> Result<u64> {
+    let total = stored
+        .total_bytes
+        .and_then(|t| u64::try_from(t).ok())
+        .filter(|t| *t > offset)
+        .ok_or_else(|| VortexError::InvalidRange("unknown total size".into()))?;
+    validate_range_response(
+        response.headers(),
+        offset,
+        total - 1,
+        total,
+        stored.etag.as_deref(),
+        stored.last_modified.as_deref(),
+    )?;
     Ok(total)
 }
 
@@ -441,7 +490,7 @@ async fn checkpoint(
     ctx.repo.checkpoint_stream(id, written as i64).await
 }
 
-async fn finalize(
+pub(super) async fn finalize(
     ctx: &TransferContext,
     download: &Download,
     dir: &Path,
@@ -453,7 +502,7 @@ async fn finalize(
         && *expected != digest
     {
         // A corrupt file cannot be resumed; the next attempt starts over.
-        ctx.repo.checkpoint_stream(&download.id, 0).await?;
+        ctx.repo.reset_progress(&download.id).await?;
         return Err(VortexError::InvalidState(
             "SHA-256 checksum mismatch".into(),
         ));
@@ -478,14 +527,14 @@ async fn finalize(
     Ok(())
 }
 
-async fn stopped(stop: &mut watch::Receiver<StopSignal>) -> StopSignal {
+pub(super) async fn stopped(stop: &mut watch::Receiver<StopSignal>) -> StopSignal {
     match stop.wait_for(|s| *s != StopSignal::Run).await {
         Ok(signal) => *signal,
         Err(_) => StopSignal::Pause,
     }
 }
 
-fn outcome_of(signal: StopSignal) -> TransferOutcome {
+pub(super) fn outcome_of(signal: StopSignal) -> TransferOutcome {
     match signal {
         StopSignal::Cancel => TransferOutcome::Cancelled,
         _ => TransferOutcome::Paused,

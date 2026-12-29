@@ -89,6 +89,7 @@ pub struct Download {
     pub updated_at: i64,
     pub started_at: Option<i64>,
     pub completed_at: Option<i64>,
+    pub auto_resume: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +118,15 @@ pub struct TransferMetadata {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub accept_ranges: bool,
+}
+
+/// Durable state of one segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SegmentState {
+    pub start: i64,
+    pub end: i64,
+    pub downloaded: i64,
+    pub active: bool,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize)]

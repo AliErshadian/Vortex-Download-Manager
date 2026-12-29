@@ -14,6 +14,7 @@ export function AddDownloadDialog({ onClose }: { onClose: () => void }) {
   const [filename, setFilename] = useState("");
   const [saveDir, setSaveDir] = useState("");
   const [sha256, setSha256] = useState("");
+  const [connections, setConnections] = useState("");
   const [plan, setPlan] = useState<TransferPlan | null>(null);
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState<string | null>(null);
@@ -61,6 +62,7 @@ export function AddDownloadDialog({ onClose }: { onClose: () => void }) {
         filename: filename.trim() || null,
         saveDir: saveDir.trim() || null,
         sha256: sha256.trim() || null,
+        connections: connections ? Number(connections) : null,
       });
       notify(`Started downloading ${created.filename}`);
       onClose();
@@ -124,10 +126,11 @@ export function AddDownloadDialog({ onClose }: { onClose: () => void }) {
                   <p className="truncate text-xs text-faint">{plan.remote.contentType ?? "Unknown type"}</p>
                 </div>
               </div>
-              <dl className="mt-4 grid grid-cols-3 gap-3 text-xs">
+              <dl className="mt-4 grid grid-cols-4 gap-3 text-xs">
                 <Field label="Size" value={plan.remote.totalBytes == null ? "Unknown" : formatBytes(plan.remote.totalBytes)} />
                 <Field label="Category" value={category?.name ?? "Uncategorized"} />
                 <Field label="Resumable" value={plan.resumable ? "Yes" : "No"} />
+                <Field label="Segments" value={String(Math.max(plan.segments.length, 1))} />
               </dl>
             </div>
             <label className="block space-y-1.5">
@@ -138,10 +141,24 @@ export function AddDownloadDialog({ onClose }: { onClose: () => void }) {
               <span className="label">Save to</span>
               <input className="input" placeholder={plan.saveDir} value={saveDir} onChange={(e) => setSaveDir(e.target.value)} />
             </label>
-            <label className="block space-y-1.5">
-              <span className="label">SHA-256 checksum (optional)</span>
-              <input className="input font-mono text-xs" placeholder="Verify the file after download" value={sha256} onChange={(e) => setSha256(e.target.value)} />
-            </label>
+            <div className="grid grid-cols-[1fr_8rem] gap-3">
+              <label className="block space-y-1.5">
+                <span className="label">SHA-256 checksum (optional)</span>
+                <input className="input font-mono text-xs" placeholder="Verify the file after download" value={sha256} onChange={(e) => setSha256(e.target.value)} />
+              </label>
+              <label className="block space-y-1.5">
+                <span className="label">Connections</span>
+                <input
+                  className="input tabular"
+                  type="number"
+                  min={1}
+                  max={32}
+                  placeholder="Default"
+                  value={connections}
+                  onChange={(e) => setConnections(e.target.value)}
+                />
+              </label>
+            </div>
           </div>
         )}
 

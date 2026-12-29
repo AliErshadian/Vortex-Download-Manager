@@ -25,6 +25,8 @@ pub enum VortexError {
     Network(String),
     #[error("server responded with HTTP {0}")]
     HttpStatus(u16),
+    #[error("invalid range response: {0}")]
+    InvalidRange(String),
     #[error("redirect rejected: {0}")]
     Redirect(String),
     #[error("credential storage error: {0}")]
@@ -46,7 +48,7 @@ impl VortexError {
             Self::InvalidInput(_) => "invalid_input",
             Self::NotFound(_) => "not_found",
             Self::InvalidState(_) => "invalid_state",
-            Self::Network(_) | Self::HttpStatus(_) => "network",
+            Self::Network(_) | Self::HttpStatus(_) | Self::InvalidRange(_) => "network",
             Self::Redirect(_) => "redirect",
             Self::Credentials(_) => "credentials",
             Self::Io(_) => "io",

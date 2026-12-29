@@ -5,7 +5,7 @@ import { mergeHistory, SPEED_HISTORY_LEN, useAppStore, withProgress } from "./ap
 describe("appStore", () => {
   it("overlays live progress only on running downloads", () => {
     const base = { id: "a", status: "downloading", downloadedBytes: 0 } as DownloadView;
-    const live = { id: "a", downloadedBytes: 50, totalBytes: 100, progress: 0.5, speed: 10, etaSeconds: 5, activeConnections: 1 };
+    const live = { id: "a", downloadedBytes: 50, totalBytes: 100, progress: 0.5, speed: 10, etaSeconds: 5, activeConnections: 1, segments: [] };
     expect(withProgress(base, live).downloadedBytes).toBe(50);
     const paused = { ...base, status: "paused" as const };
     expect(withProgress(paused, live)).toBe(paused);

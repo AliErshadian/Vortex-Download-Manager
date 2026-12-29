@@ -11,6 +11,13 @@ export type DownloadStatus =
 
 export type DownloadFilter = "all" | "active" | "queued" | "completed" | "failed";
 
+export interface SegmentView {
+  start: number;
+  end: number;
+  downloaded: number;
+  active: boolean;
+}
+
 export interface DownloadView {
   id: string;
   url: string;
@@ -23,6 +30,8 @@ export interface DownloadView {
   speed: number;
   etaSeconds: number | null;
   activeConnections: number;
+  maxConnections: number;
+  segments: SegmentView[];
   categoryId: string | null;
   errorMessage: string | null;
   createdAt: number;
@@ -38,6 +47,7 @@ export interface DownloadProgress {
   speed: number;
   etaSeconds: number | null;
   activeConnections: number;
+  segments: SegmentView[];
 }
 
 export interface AddDownload {
@@ -45,6 +55,7 @@ export interface AddDownload {
   filename: string | null;
   saveDir: string | null;
   sha256: string | null;
+  connections: number | null;
 }
 
 export interface DownloadCounts {

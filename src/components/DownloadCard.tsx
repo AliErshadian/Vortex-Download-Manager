@@ -1,7 +1,7 @@
 import { Clock, ExternalLink, FolderOpen, Gauge, Network, Pause, Play, X } from "lucide-react";
 import type { DownloadActions } from "@/hooks/useDownloadActions";
 import { formatBytes, formatDuration, formatSpeed } from "@/services/format";
-import type { Category, DownloadView } from "@/types";
+import type { Category, DownloadView, SegmentView } from "@/types";
 import { FileIcon } from "./FileIcon";
 import { ProgressBar, StatusBadge } from "./ui";
 
@@ -73,7 +73,11 @@ export function DownloadCard({ download: d, category, actions }: Props) {
 
       <div className="mt-4 flex items-center gap-3">
         <div className="flex-1">
-          <ProgressBar value={d.progress} status={d.status} />
+          {d.segments.length > 1 && d.totalBytes ? (
+            <SegmentBar segments={d.segments} total={d.totalBytes} paused={!running} value={d.progress} />
+          ) : (
+            <ProgressBar value={d.progress} status={d.status} />
+          )}
         </div>
         <span className="tabular w-10 text-right text-xs font-medium">{pct}</span>
       </div>
@@ -90,11 +94,41 @@ export function DownloadCard({ download: d, category, actions }: Props) {
         <Meta
           icon={Network}
           label="Connections"
-          value={`${d.activeConnections} ${d.activeConnections === 1 ? "connection" : "connections"}`}
+          value={`${d.activeConnections} ${d.activeConnections === 1 ? "connection" : "connections"}${d.segments.length > 1 ? ` · ${d.segments.length} segments` : ""}`}
         />
       </dl>
       {d.errorMessage && <p className="mt-2 text-xs text-danger">{d.errorMessage}</p>}
     </article>
+  );
+}
+
+function SegmentBar({ segments, total, paused, value }: { segments: SegmentView[]; total: number; paused: boolean; value: number | null }) {
+  return (
+    <div
+      className="relative h-1.5 overflow-hidden rounded-full bg-white/5"
+      role="progressbar"
+      aria-label={`${segments.length} segments`}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-valuenow={value == null ? undefined : Math.round(value * 100)}
+      title={`${segments.length} segments`}
+    >
+      {segments.map((s) => {
+        const len = s.end - s.start + 1;
+        return (
+          <div
+            key={s.start}
+            className="absolute inset-y-0 border-r border-surface last:border-r-0"
+            style={{ left: `${(s.start / total) * 100}%`, width: `${(len / total) * 100}%` }}
+          >
+            <div
+              className={`h-full transition-[width] duration-300 ${paused ? "bg-warning" : "bg-gradient-to-r from-accent to-accent-2"}`}
+              style={{ width: `${(s.downloaded / len) * 100}%` }}
+            />
+          </div>
+        );
+      })}
+    </div>
   );
 }
 

@@ -286,6 +286,85 @@ impl Repository {
         self.get_download(id).await
     }
 
+    /// Records metadata and the segment layout for a segmented transfer.
+    pub async fn begin_segmented(
+        &self,
+        id: &str,
+        meta: &TransferMetadata,
+        layout: &[SegmentState],
+    ) -> Result<Download> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "UPDATE downloads SET final_url = ?, temp_path = ?, total_bytes = ?,
+                content_type = COALESCE(?, content_type), etag = ?, last_modified = ?, accept_ranges = 1
+             WHERE id = ?",
+        )
+        .bind(&meta.final_url)
+        .bind(&meta.temp_path)
+        .bind(meta.total_bytes)
+        .bind(&meta.content_type)
+        .bind(&meta.etag)
+        .bind(&meta.last_modified)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        write_layout(&mut tx, id, layout).await?;
+        let current = fetch_in(&mut tx, id).await?;
+        transition(
+            &mut tx,
+            &current,
+            DownloadStatus::Downloading,
+            "started",
+            None,
+        )
+        .await?;
+        tx.commit().await?;
+        self.get_download(id).await
+    }
+
+    /// Replaces the stored segment layout and the derived total atomically.
+    pub async fn checkpoint_layout(&self, id: &str, layout: &[SegmentState]) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        write_layout(&mut tx, id, layout).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Discards all recorded progress so the next attempt starts over.
+    pub async fn reset_progress(&self, id: &str) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM download_segments WHERE download_id = ?")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE downloads SET downloaded_bytes = 0, updated_at = ? WHERE id = ?")
+            .bind(now_ms())
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_auto_resume(&self, id: &str, enabled: bool) -> Result<()> {
+        sqlx::query("UPDATE downloads SET auto_resume = ? WHERE id = ?")
+            .bind(enabled)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Downloads that were running when VORTEX last stopped.
+    pub async fn auto_resumable(&self) -> Result<Vec<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT id FROM downloads WHERE auto_resume = 1 AND status IN ('paused', 'queued')
+             ORDER BY created_at",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
     /// Persists the durable offset of a single-connection transfer.
     pub async fn checkpoint_stream(&self, id: &str, bytes: i64) -> Result<()> {
         let now = now_ms();
@@ -364,6 +443,17 @@ impl Repository {
              AND status NOT IN ('completed', 'cancelled')",
         )
         .bind(save_dir)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Stored segments for every unfinished download.
+    pub async fn unfinished_segments(&self) -> Result<Vec<DownloadSegment>> {
+        Ok(sqlx::query_as::<_, DownloadSegment>(
+            "SELECT s.* FROM download_segments s JOIN downloads d ON d.id = s.download_id
+             WHERE d.status IN ('connecting', 'downloading', 'paused', 'failed')
+             ORDER BY s.download_id, s.start_byte",
+        )
         .fetch_all(&self.pool)
         .await?)
     }
@@ -558,6 +648,61 @@ impl Repository {
     }
 }
 
+async fn write_layout(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+    layout: &[SegmentState],
+) -> Result<()> {
+    let now = now_ms();
+    sqlx::query("DELETE FROM download_segments WHERE download_id = ?")
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    let mut total = 0;
+    for (index, seg) in layout.iter().enumerate() {
+        let len = seg.end - seg.start + 1;
+        if seg.downloaded < 0 || seg.downloaded > len {
+            return Err(VortexError::InvalidInput("invalid segment offset".into()));
+        }
+        let status = if seg.downloaded == len {
+            SegmentStatus::Completed
+        } else if seg.active {
+            SegmentStatus::Active
+        } else {
+            SegmentStatus::Pending
+        };
+        sqlx::query(
+            "INSERT INTO download_segments
+                (download_id, segment_index, start_byte, end_byte, downloaded_bytes, status, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(id)
+        .bind(index as i64)
+        .bind(seg.start)
+        .bind(seg.end)
+        .bind(seg.downloaded)
+        .bind(status)
+        .bind(now)
+        .execute(&mut **tx)
+        .await?;
+        total += seg.downloaded;
+    }
+    let updated = sqlx::query(
+        "UPDATE downloads SET downloaded_bytes = ?, updated_at = ?
+         WHERE id = ? AND (total_bytes IS NULL OR ? <= total_bytes)",
+    )
+    .bind(total)
+    .bind(now)
+    .bind(id)
+    .bind(total)
+    .execute(&mut **tx)
+    .await?;
+    if updated.rows_affected() != 1 {
+        return Err(VortexError::InvalidInput("invalid progress offset".into()));
+    }
+    Ok(())
+}
+
 async fn fetch_in(tx: &mut Transaction<'_, Sqlite>, id: &str) -> Result<Download> {
     sqlx::query_as::<_, Download>("SELECT * FROM downloads WHERE id = ?")
         .bind(id)
@@ -661,7 +806,18 @@ async fn transition(
             .await?;
     }
 
+    if status == DownloadStatus::Connecting {
+        sqlx::query("UPDATE downloads SET auto_resume = 1 WHERE id = ?")
+            .bind(&current.id)
+            .execute(&mut **tx)
+            .await?;
+    }
+
     if status.is_terminal() {
+        sqlx::query("UPDATE downloads SET auto_resume = 0 WHERE id = ?")
+            .bind(&current.id)
+            .execute(&mut **tx)
+            .await?;
         sqlx::query("DELETE FROM download_queue WHERE download_id = ?")
             .bind(&current.id)
             .execute(&mut **tx)
