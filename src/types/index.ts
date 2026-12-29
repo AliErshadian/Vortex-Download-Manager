@@ -30,6 +30,23 @@ export interface DownloadView {
   completedAt: number | null;
 }
 
+export interface DownloadProgress {
+  id: string;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  progress: number | null;
+  speed: number;
+  etaSeconds: number | null;
+  activeConnections: number;
+}
+
+export interface AddDownload {
+  url: string;
+  filename: string | null;
+  saveDir: string | null;
+  sha256: string | null;
+}
+
 export interface DownloadCounts {
   total: number;
   active: number;

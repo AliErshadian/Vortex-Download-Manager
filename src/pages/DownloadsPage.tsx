@@ -6,7 +6,7 @@ import { useDownloadActions } from "@/hooks/useDownloadActions";
 import { useQuery } from "@/hooks/useQuery";
 import { NAV_ITEMS } from "@/layouts/navigation";
 import { api } from "@/services/api";
-import { useAppStore } from "@/store/appStore";
+import { useAppStore, withProgress } from "@/store/appStore";
 import type { DownloadFilter } from "@/types";
 
 const EMPTY: Record<DownloadFilter, [string, string]> = {
@@ -20,7 +20,7 @@ const EMPTY: Record<DownloadFilter, [string, string]> = {
 export function DownloadsPage({ filter }: { filter: DownloadFilter }) {
   const revision = useAppStore((s) => s.revisions.downloads);
   const categories = useAppStore((s) => s.categories);
-  const capabilities = useAppStore((s) => s.dashboard?.capabilities) ?? { transfers: false };
+  const progress = useAppStore((s) => s.progress);
   const actions = useDownloadActions();
   const { data, error, loading, reload } = useQuery(() => api.downloads(filter), [filter, revision]);
   const [search, setSearch] = useState("");
@@ -58,9 +58,8 @@ export function DownloadsPage({ filter }: { filter: DownloadFilter }) {
           {visible.map((d) => (
             <DownloadCard
               key={d.id}
-              download={d}
+              download={withProgress(d, progress[d.id])}
               category={categories.find((c) => c.id === d.categoryId)}
-              capabilities={capabilities}
               actions={actions}
             />
           ))}

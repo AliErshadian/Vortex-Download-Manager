@@ -6,9 +6,8 @@ export interface DownloadActions {
   cancel: (id: string) => void;
   openFile: (id: string) => void;
   openFolder: (id: string) => void;
-  /** Present once the engine supports transfers. */
-  pause?: (id: string) => void;
-  resume?: (id: string) => void;
+  pause: (id: string) => void;
+  resume: (id: string) => void;
 }
 
 export function useDownloadActions(): DownloadActions {
@@ -17,6 +16,8 @@ export function useDownloadActions(): DownloadActions {
     const run = (p: Promise<unknown>) => void p.catch((err) => notify(errorMessage(err)));
     return {
       cancel: (id) => run(api.cancelDownload(id)),
+      pause: (id) => run(api.pauseDownload(id)),
+      resume: (id) => run(api.resumeDownload(id)),
       openFile: (id) => run(api.openFile(id)),
       openFolder: (id) => run(api.openFolder(id)),
     };

@@ -77,8 +77,21 @@ pub fn resolve_in_dir(root: &Path, filename: &str) -> Result<PathBuf> {
 
 /// Finds a filename in `root` that does not collide with an existing file.
 pub fn unique_filename(root: &Path, filename: &str) -> Result<String> {
+    unique_filename_excluding(root, filename, &[])
+}
+
+/// Like [`unique_filename`], also avoiding names reserved by other downloads.
+pub fn unique_filename_excluding(
+    root: &Path,
+    filename: &str,
+    reserved: &[String],
+) -> Result<String> {
     let safe = sanitize_filename(filename);
-    if resolve_in_dir(root, &safe)?.symlink_metadata().is_err() {
+    let taken = |name: &str| -> Result<bool> {
+        Ok(reserved.iter().any(|r| r.eq_ignore_ascii_case(name))
+            || resolve_in_dir(root, name)?.symlink_metadata().is_ok())
+    };
+    if !taken(&safe)? {
         return Ok(safe);
     }
     let (stem, ext) = match safe.rfind('.') {

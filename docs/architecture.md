@@ -5,7 +5,7 @@
 The Rust backend owns networking, downloads, scheduling, persistence and file operations. The React frontend only renders state and forwards user actions.
 
 - Frontend to backend: Tauri commands in `src-tauri/src/commands`, wrapped by `src/services/api.ts`.
-- Backend to frontend: events in `src-tauri/src/events`. `vortex://telemetry` is emitted every second with the measured throughput. `vortex://state-changed` tells the frontend which data to reload.
+- Backend to frontend: events in `src-tauri/src/events`. `vortex://telemetry` is emitted every second with the measured throughput. `vortex://state-changed` tells the frontend which data to reload. `vortex://progress` carries live progress for running transfers four times a second.
 
 `DownloadManager` (`engine/manager.rs`) is the single entry point for application logic. Commands stay thin, and the manager talks to the UI through the `EventSink` trait, so it can be tested without Tauri.
 
@@ -23,11 +23,21 @@ The Rust backend owns networking, downloads, scheduling, persistence and file op
 | `events` | Event names and sinks |
 | `utils` | Error type and time helpers |
 
-## Phase 1 scope of the engine
+## Transfers
 
-The engine modules contain the foundations later phases build on. `Downloader::plan` validates a URL, inspects the remote file with a HEAD request (falling back to a one-byte range request) and returns a `TransferPlan` with the filename, category and segment layout. No bytes are transferred yet.
+Each download runs as one Tokio task using a single HTTP connection (`engine/downloader.rs`).
 
-`EngineCapabilities.transfers` is `false` in this phase. The UI disables Pause and Resume based on that flag. Cancel, Open file and Open folder are implemented.
+- `add_download` validates and inspects the URL, stores the download and starts it immediately.
+- The body is streamed through a 256 KiB buffer into a temporary file beside the destination.
+- Once a second, and whenever a transfer stops, the file is flushed to disk and the offset is saved in SQLite. The database therefore never records bytes that are not durable.
+- Pause stops the stream and keeps the temporary file. Cancel stops the stream and deletes it.
+- Resume sends `Range` and `If-Range`. A `206` response must continue at the saved offset with the same size and ETag. A `200` response, or a server without range support or a validator, restarts from the beginning.
+- A failed transfer keeps its partial file, and the user can resume it.
+- On completion the length is checked, the SHA-256 is computed and compared with an optional expected value, and the file is renamed into place without overwriting an existing file.
+- Add, pause, resume and cancel are serialized by one lock in `DownloadManager`.
+- Closing the app pauses running transfers. They stay paused after a restart until the user resumes them.
+
+Segmentation, the queue runner, automatic retries, scheduling and speed limiting are later phases. The related settings are stored but not yet applied to transfers.
 
 ## Persistence
 
@@ -37,7 +47,8 @@ Tables: `downloads`, `download_segments`, `download_categories`, `download_histo
 
 - Creating a download inserts its segments, queue entry and history entry in one transaction.
 - Status changes and their history entries are written in one transaction.
-- Segment offsets are checkpointed together with the download total.
+- Progress checkpoints update the download and its segment together.
+- Write transactions use `BEGIN IMMEDIATE` so concurrent transfers do not fail on lock upgrades.
 - On startup, downloads left in `connecting` or `downloading` are moved to `paused`.
 - `download_history` records the bytes transferred since the previous transition, which feeds the daily traffic chart.
 - Timestamps are Unix milliseconds.
@@ -57,4 +68,4 @@ The built-in categories are configuration. No downloads are seeded.
 
 ## Frontend
 
-`src/` is split into `components`, `pages`, `hooks`, `services`, `store`, `types`, `layouts` and `assets`. A Zustand store holds the dashboard snapshot, categories and the rolling speed history. Pages load their own data with `useQuery` and refresh when a matching `state-changed` event arrives.
+`src/` is split into `components`, `pages`, `hooks`, `services`, `store`, `types`, `layouts` and `assets`. A Zustand store holds the dashboard snapshot, categories, the rolling speed history and live transfer progress. Pages load their own data with `useQuery` and refresh when a matching `state-changed` event arrives.

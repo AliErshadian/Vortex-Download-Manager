@@ -136,7 +136,7 @@ impl HttpClient {
     }
 }
 
-fn metadata_from(response: &Response) -> RemoteMetadata {
+pub fn metadata_from(response: &Response) -> RemoteMetadata {
     let h = response.headers();
     let get =
         |name: header::HeaderName| h.get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
@@ -189,11 +189,13 @@ async fn ensure_public_resolution(url: &Url) -> Result<()> {
     Ok(())
 }
 
-fn network_error(err: reqwest::Error) -> VortexError {
+pub fn network_error(err: reqwest::Error) -> VortexError {
     let kind = if err.is_timeout() {
         "the request timed out"
     } else if err.is_connect() {
         "could not connect to the server"
+    } else if err.is_body() || err.is_decode() {
+        "the connection was interrupted"
     } else {
         "the request failed"
     };

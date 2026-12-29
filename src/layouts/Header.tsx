@@ -1,4 +1,4 @@
-import { ArrowDownToLine, Link2 } from "lucide-react";
+import { ArrowDownToLine, Plus } from "lucide-react";
 import { formatSpeed } from "@/services/format";
 import { useAppStore } from "@/store/appStore";
 import { NAV_ITEMS } from "./navigation";
@@ -23,7 +23,7 @@ export function SpeedIndicator() {
   );
 }
 
-export function Header({ onInspect }: { onInspect: () => void }) {
+export function Header({ onAdd }: { onAdd: () => void }) {
   const page = useAppStore((s) => s.page);
   const item = NAV_ITEMS.find((i) => i.id === page)!;
   return (
@@ -34,9 +34,9 @@ export function Header({ onInspect }: { onInspect: () => void }) {
       </div>
       <div className="flex items-center gap-2.5">
         <SpeedIndicator />
-        <button className="btn-primary" onClick={onInspect}>
-          <Link2 className="size-4" />
-          Inspect link
+        <button className="btn-primary" onClick={onAdd}>
+          <Plus className="size-4" />
+          New download
         </button>
       </div>
     </header>

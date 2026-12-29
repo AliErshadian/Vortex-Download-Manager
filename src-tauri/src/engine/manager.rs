@@ -1,13 +1,17 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, RwLock, watch};
+use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use super::connection::{ConnectionPool, GLOBAL_CONNECTION_LIMIT};
-use super::downloader::{Downloader, TransferPlan};
+use super::downloader::{
+    Downloader, LiveProgress, StopSignal, TransferContext, TransferOutcome, TransferPlan, blocking,
+    categorize, run_transfer,
+};
 use super::resume::recover_after_restart;
 use super::retry::RetryPolicy;
 use super::scheduler::{self, ScheduleState};
@@ -15,11 +19,15 @@ use super::speed::{SpeedSample, SpeedTracker, eta_seconds};
 use crate::config::settings::PROXY_PASSWORD_KEY;
 use crate::config::{AppPaths, AppSettings};
 use crate::database::models::{
-    Category, Download, DownloadCounts, DownloadFilter, DownloadStatus, ScheduledDownload,
+    Category, Download, DownloadCounts, DownloadFilter, DownloadStatus, NewDownload,
+    ScheduledDownload,
 };
 use crate::database::{self, Repository};
 use crate::events::{ChangeScope, EventSink};
-use crate::filesystem::paths::{existing_file_in_dir, validate_download_dir};
+use crate::filesystem::checksum::normalize_sha256;
+use crate::filesystem::paths::{
+    existing_file_in_dir, unique_filename_excluding, validate_download_dir,
+};
 use crate::filesystem::temp::remove_temp_file;
 use crate::network::http::HttpClient;
 use crate::security::credentials::CredentialVault;
@@ -110,6 +118,36 @@ pub struct NewCategory {
     pub color: String,
 }
 
+/// Live progress of one running transfer.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DownloadProgress {
+    pub id: String,
+    pub downloaded_bytes: i64,
+    pub total_bytes: Option<i64>,
+    pub progress: Option<f64>,
+    pub speed: u64,
+    pub eta_seconds: Option<u64>,
+    pub active_connections: u32,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddDownload {
+    pub url: String,
+    pub filename: Option<String>,
+    pub save_dir: Option<String>,
+    pub sha256: Option<String>,
+}
+
+struct ActiveTransfer {
+    stop: watch::Sender<StopSignal>,
+    live: Arc<LiveProgress>,
+    task: Option<JoinHandle<()>>,
+}
+
+type Transfers = Arc<std::sync::Mutex<HashMap<String, ActiveTransfer>>>;
+
 struct Runtime {
     settings: AppSettings,
     /// `None` when the saved proxy could not be applied; requests are then
@@ -124,8 +162,12 @@ pub struct DownloadManager {
     runtime: RwLock<Runtime>,
     vault: Mutex<Option<Arc<CredentialVault>>>,
     connections: ConnectionPool,
-    speed: SpeedTracker,
+    speed: Arc<SpeedTracker>,
     events: Arc<dyn EventSink>,
+    transfers: Transfers,
+    /// Serializes add, pause, resume and cancel so state changes cannot race.
+    control: Mutex<()>,
+    finalize_lock: Arc<Mutex<()>>,
 }
 
 impl DownloadManager {
@@ -142,8 +184,11 @@ impl DownloadManager {
             }),
             vault: Mutex::new(None),
             connections: ConnectionPool::new(GLOBAL_CONNECTION_LIMIT),
-            speed: SpeedTracker::new(settings.speed_limit),
+            speed: Arc::new(SpeedTracker::new(settings.speed_limit)),
             events,
+            transfers: Arc::default(),
+            control: Mutex::new(()),
+            finalize_lock: Arc::default(),
         };
         if settings.proxy.is_some() {
             let http = manager
@@ -159,19 +204,41 @@ impl DownloadManager {
     }
 
     pub fn capabilities(&self) -> EngineCapabilities {
-        EngineCapabilities { transfers: false }
+        EngineCapabilities { transfers: true }
     }
 
     pub fn repository(&self) -> &Repository {
         &self.repo
     }
 
+    /// Pauses running transfers, persisting their progress, then closes the database.
     pub async fn shutdown(&self) {
+        let _control = self.control.lock().await;
+        let ids: Vec<String> = self
+            .transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        for id in ids {
+            self.stop_transfer(&id, StopSignal::Pause).await;
+        }
         self.connections.close();
         self.repo.close().await;
     }
 
-    fn view(&self, d: Download) -> DownloadView {
+    fn view(&self, mut d: Download) -> DownloadView {
+        if d.status.is_active()
+            && let Some(t) = self
+                .transfers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&d.id)
+        {
+            d.downloaded_bytes = t.live.downloaded() as i64;
+            d.total_bytes = t.live.total().map(|v| v as i64);
+        }
         let speed = if d.status.is_active() {
             self.speed.speed_of(&d.id)
         } else {
@@ -268,16 +335,226 @@ impl DownloadManager {
             connections: &self.connections,
             // Interactive inspection keeps retries short.
             retry: RetryPolicy::new(settings.max_retries.min(2)),
-            max_segments: settings.connections_per_download,
+            // Phase 2 transfers use a single connection.
+            max_segments: 1,
         };
         downloader
             .plan(url, &BTreeMap::new(), &dir, &categories)
             .await
     }
 
-    pub async fn cancel_download(&self, id: &str) -> Result<DownloadView> {
+    async fn client(&self) -> Result<HttpClient> {
+        self.runtime
+            .read()
+            .await
+            .http
+            .clone()
+            .ok_or_else(|| VortexError::InvalidState("proxy settings could not be applied".into()))
+    }
+
+    /// Validates and inspects a URL, stores the download and starts it.
+    pub async fn add_download(&self, input: AddDownload) -> Result<DownloadView> {
+        let sha256 = match input.sha256.as_deref().map(str::trim) {
+            Some(v) if !v.is_empty() => Some(normalize_sha256(v)?),
+            _ => None,
+        };
+        let custom_dir = match input.save_dir.as_deref().map(str::trim) {
+            Some(v) if !v.is_empty() => {
+                let v = PathBuf::from(v);
+                Some(blocking(move || validate_download_dir(&v)).await?)
+            }
+            _ => None,
+        };
+        let plan = self.inspect_url(&input.url).await?;
+        let dir = match custom_dir {
+            Some(dir) => dir,
+            None => {
+                let dir = PathBuf::from(&plan.save_dir);
+                blocking(move || validate_download_dir(&dir)).await?
+            }
+        };
+        let requested = input
+            .filename
+            .as_deref()
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .unwrap_or(&plan.remote.filename)
+            .to_string();
+        let categories = self.repo.categories().await?;
+        let http = self.client().await?;
+
+        let _control = self.control.lock().await;
+        let save_dir = dir.to_string_lossy().into_owned();
+        let reserved = self.repo.reserved_filenames(&save_dir).await?;
+        let filename =
+            blocking(move || unique_filename_excluding(&dir, &requested, &reserved)).await?;
+        let total = plan.remote.total_bytes.and_then(|t| i64::try_from(t).ok());
+        let new = NewDownload {
+            id: uuid::Uuid::new_v4().to_string(),
+            url: plan.url,
+            category_id: categorize(&filename, &categories).map(|c| c.id.clone()),
+            filename,
+            save_dir,
+            total_bytes: total,
+            content_type: plan.remote.content_type,
+            etag: plan.remote.etag,
+            last_modified: plan.remote.last_modified,
+            accept_ranges: plan.remote.accept_ranges,
+            sha256_expected: sha256,
+            max_connections: 1,
+        };
+        let segments: Vec<(i64, i64)> = total
+            .filter(|t| *t > 0)
+            .map(|t| (0, t - 1))
+            .into_iter()
+            .collect();
+        let created = self.repo.create_download(&new, &segments).await?;
+        self.launch(created, http).await
+    }
+
+    async fn launch(&self, download: Download, http: HttpClient) -> Result<DownloadView> {
+        let id = download.id.clone();
+        let download = self
+            .repo
+            .set_status(&id, DownloadStatus::Connecting, "connecting", None)
+            .await?;
+        let ctx = TransferContext {
+            repo: self.repo.clone(),
+            http,
+            connections: self.connections.clone(),
+            speed: self.speed.clone(),
+            events: self.events.clone(),
+            finalize_lock: self.finalize_lock.clone(),
+        };
+        let live = Arc::new(LiveProgress::new(
+            download.downloaded_bytes.max(0) as u64,
+            download.total_bytes.map(|t| t.max(0) as u64),
+        ));
+        let (stop, stop_rx) = watch::channel(StopSignal::Run);
+        let transfers = self.transfers.clone();
+        let task_live = live.clone();
+        let task_download = download.clone();
+        {
+            // Hold the lock while spawning so the task cannot finish before it is registered.
+            let mut map = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
+            let task = tokio::spawn(async move {
+                let id = task_download.id.clone();
+                let result = run_transfer(&ctx, task_download, &task_live, stop_rx.clone()).await;
+                let settle = match result {
+                    Ok(TransferOutcome::Completed | TransferOutcome::Cancelled) => Ok(()),
+                    Ok(TransferOutcome::Paused) => ctx
+                        .repo
+                        .set_status(&id, DownloadStatus::Paused, "paused", None)
+                        .await
+                        .map(drop),
+                    Err(_) if *stop_rx.borrow() == StopSignal::Cancel => Ok(()),
+                    Err(err) => {
+                        tracing::warn!(%id, code = err.code(), "download failed");
+                        ctx.repo
+                            .set_status(
+                                &id,
+                                DownloadStatus::Failed,
+                                "failed",
+                                Some(&err.to_string()),
+                            )
+                            .await
+                            .map(drop)
+                    }
+                };
+                if let Err(err) = settle {
+                    tracing::error!(%id, code = err.code(), "could not save download state");
+                }
+                ctx.speed.remove(&id);
+                transfers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+                ctx.events.state_changed(ChangeScope::Downloads);
+            });
+            map.insert(
+                id,
+                ActiveTransfer {
+                    stop,
+                    live,
+                    task: Some(task),
+                },
+            );
+        }
+        self.events.state_changed(ChangeScope::Downloads);
+        Ok(self.view(download))
+    }
+
+    /// Signals a running transfer and waits until it has stopped.
+    async fn stop_transfer(&self, id: &str, signal: StopSignal) {
+        let task = {
+            let mut map = self.transfers.lock().unwrap_or_else(|e| e.into_inner());
+            map.get_mut(id).and_then(|t| {
+                t.stop.send_replace(signal);
+                t.task.take()
+            })
+        };
+        if let Some(task) = task
+            && let Err(err) = task.await
+        {
+            tracing::error!(%id, %err, "transfer task ended unexpectedly");
+            self.transfers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(id);
+        }
+    }
+
+    pub async fn pause_download(&self, id: &str) -> Result<DownloadView> {
+        let _control = self.control.lock().await;
         let current = self.repo.get_download(id).await?;
-        if current.status.is_terminal() {
+        if !current.status.is_active() {
+            return Err(VortexError::InvalidState(
+                "this download is not running".into(),
+            ));
+        }
+        self.stop_transfer(id, StopSignal::Pause).await;
+        let mut updated = self.repo.get_download(id).await?;
+        if updated.status.is_active() {
+            updated = self
+                .repo
+                .set_status(id, DownloadStatus::Paused, "paused", None)
+                .await?;
+            self.events.state_changed(ChangeScope::Downloads);
+        }
+        Ok(self.view(updated))
+    }
+
+    /// Continues a paused or failed download.
+    pub async fn resume_download(&self, id: &str) -> Result<DownloadView> {
+        let http = self.client().await?;
+        let _control = self.control.lock().await;
+        let current = self.repo.get_download(id).await?;
+        if !matches!(
+            current.status,
+            DownloadStatus::Paused | DownloadStatus::Failed | DownloadStatus::Queued
+        ) {
+            return Err(VortexError::InvalidState(
+                "this download cannot be resumed".into(),
+            ));
+        }
+        // A just-finished task may still be unregistering itself.
+        self.stop_transfer(id, StopSignal::Pause).await;
+        self.launch(current, http).await
+    }
+
+    pub async fn cancel_download(&self, id: &str) -> Result<DownloadView> {
+        let _control = self.control.lock().await;
+        let cancellable =
+            |s: DownloadStatus| !matches!(s, DownloadStatus::Completed | DownloadStatus::Cancelled);
+        let current = self.repo.get_download(id).await?;
+        if !cancellable(current.status) {
+            return Err(VortexError::InvalidState(
+                "this download has already finished".into(),
+            ));
+        }
+        self.stop_transfer(id, StopSignal::Cancel).await;
+        let current = self.repo.get_download(id).await?;
+        if !cancellable(current.status) {
             return Err(VortexError::InvalidState(
                 "this download has already finished".into(),
             ));
@@ -289,14 +566,41 @@ impl DownloadManager {
         self.speed.remove(id);
         let dir = PathBuf::from(&updated.save_dir);
         let owned_id = id.to_string();
-        let cleanup = tokio::task::spawn_blocking(move || remove_temp_file(&dir, &owned_id))
-            .await
-            .map_err(|e| VortexError::System(e.to_string()))?;
-        if let Err(err) = cleanup {
+        if let Err(err) = blocking(move || remove_temp_file(&dir, &owned_id)).await {
             tracing::warn!(code = err.code(), "could not remove temporary file");
         }
         self.events.state_changed(ChangeScope::Downloads);
         Ok(self.view(updated))
+    }
+
+    /// Publishes live progress for every running transfer.
+    pub fn publish_progress(&self) -> Vec<DownloadProgress> {
+        let updates: Vec<DownloadProgress> = self
+            .transfers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(id, t)| {
+                let downloaded = t.live.downloaded();
+                let total = t.live.total();
+                let speed = self.speed.speed_of(id);
+                DownloadProgress {
+                    id: id.clone(),
+                    downloaded_bytes: downloaded as i64,
+                    total_bytes: total.map(|v| v as i64),
+                    progress: total
+                        .filter(|v| *v > 0)
+                        .map(|v| (downloaded as f64 / v as f64).min(1.0)),
+                    speed,
+                    eta_seconds: eta_seconds(downloaded, total, speed),
+                    active_connections: self.connections.active_for(id),
+                }
+            })
+            .collect();
+        if !updates.is_empty() {
+            self.events.progress(&updates);
+        }
+        updates
     }
 
     /// Path of a completed download's file, for an explicit open request.
@@ -461,6 +765,7 @@ mod tests {
 
     impl EventSink for Recorder {
         fn telemetry(&self, _: &Telemetry) {}
+        fn progress(&self, _: &[DownloadProgress]) {}
         fn state_changed(&self, _: ChangeScope) {
             self.changes.fetch_add(1, Ordering::SeqCst);
         }

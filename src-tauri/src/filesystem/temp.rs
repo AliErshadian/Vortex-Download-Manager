@@ -33,6 +33,23 @@ pub fn create_temp_file(root: &Path, download_id: &str) -> Result<(PathBuf, File
     Ok((path, file))
 }
 
+/// Opens an existing temporary file for appending, if one is present.
+pub fn open_temp_file(root: &Path, download_id: &str) -> Result<Option<(PathBuf, File)>> {
+    let path = temp_path(root, download_id)?;
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(VortexError::UnsafePath(
+                "temporary path is not a file".into(),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let file = OpenOptions::new().read(true).write(true).open(&path)?;
+    Ok(Some((path, file)))
+}
+
 /// Removes a download's temporary file if present.
 pub fn remove_temp_file(root: &Path, download_id: &str) -> Result<bool> {
     let path = temp_path(root, download_id)?;
@@ -51,6 +68,11 @@ pub fn finalize_temp_file(root: &Path, download_id: &str, filename: &str) -> Res
         return Err(VortexError::InvalidState(
             "destination already exists".into(),
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o644))?;
     }
     std::fs::rename(&source, &target)?;
     Ok(target)

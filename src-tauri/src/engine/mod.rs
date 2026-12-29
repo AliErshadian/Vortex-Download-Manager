@@ -1,8 +1,6 @@
-//! Download engine foundations.
-//!
-//! Phase 1 provides planning, connection accounting, speed measurement,
-//! retry and resume policy, schedule evaluation and crash recovery. Byte
-//! transfer itself is added in Phase 2.
+//! Download engine: single-connection transfers, planning, connection
+//! accounting, speed measurement, retry and resume policy, schedule
+//! evaluation and crash recovery.
 
 pub mod connection;
 pub mod downloader;

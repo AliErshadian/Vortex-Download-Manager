@@ -1,19 +1,34 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
+use reqwest::header::{self, HeaderMap, HeaderValue};
+use reqwest::{Method, Response, StatusCode};
 use serde::Serialize;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt, BufWriter};
+use tokio::sync::{Mutex, watch};
 
 use super::connection::ConnectionPool;
-use super::resume::supports_resume;
+use super::resume::{ResumeDecision, decide_resume, supports_resume};
 use super::retry::RetryPolicy;
 use super::segment::{ByteRange, plan_segments};
-use crate::database::models::Category;
+use super::speed::SpeedTracker;
+use crate::database::Repository;
+use crate::database::models::{Category, Download, TransferMetadata};
+use crate::events::{ChangeScope, EventSink};
+use crate::filesystem::checksum::sha256_file;
 use crate::filesystem::filename::extension;
-use crate::filesystem::paths::unique_filename;
-use crate::network::headers::build_headers;
-use crate::network::http::{HttpClient, RemoteMetadata};
+use crate::filesystem::paths::{unique_filename, validate_download_dir};
+use crate::filesystem::temp::{
+    create_temp_file, finalize_temp_file, open_temp_file, remove_temp_file,
+};
+use crate::network::headers::{build_headers, parse_content_range};
+use crate::network::http::{HttpClient, RemoteMetadata, metadata_from, network_error};
 use crate::security::url_policy::validate_download_url;
-use crate::utils::Result;
+use crate::utils::{Result, VortexError};
 
 /// Everything needed to start a transfer.
 #[derive(Debug, Clone, Serialize)]
@@ -81,4 +96,406 @@ pub fn categorize<'c>(filename: &str, categories: &'c [Category]) -> Option<&'c 
         .filter(|c| !c.is_builtin)
         .find(matches)
         .or_else(|| categories.iter().find(matches))
+}
+
+const WRITE_BUFFER: usize = 256 * 1024;
+pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
+const UNKNOWN: u64 = u64::MAX;
+
+/// Why a running transfer should stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopSignal {
+    Run,
+    Pause,
+    Cancel,
+}
+
+/// In-memory progress of a running transfer, read by the UI layer.
+#[derive(Debug)]
+pub struct LiveProgress {
+    downloaded: AtomicU64,
+    total: AtomicU64,
+}
+
+impl LiveProgress {
+    pub fn new(downloaded: u64, total: Option<u64>) -> Self {
+        let live = Self {
+            downloaded: AtomicU64::new(downloaded),
+            total: AtomicU64::new(UNKNOWN),
+        };
+        live.set_total(total);
+        live
+    }
+
+    pub fn downloaded(&self) -> u64 {
+        self.downloaded.load(Ordering::Relaxed)
+    }
+
+    pub fn total(&self) -> Option<u64> {
+        Some(self.total.load(Ordering::Relaxed)).filter(|t| *t != UNKNOWN)
+    }
+
+    fn set_downloaded(&self, value: u64) {
+        self.downloaded.store(value, Ordering::Relaxed);
+    }
+
+    fn set_total(&self, value: Option<u64>) {
+        self.total
+            .store(value.unwrap_or(UNKNOWN), Ordering::Relaxed);
+    }
+}
+
+/// Shared services a transfer task needs.
+#[derive(Clone)]
+pub struct TransferContext {
+    pub repo: Repository,
+    pub http: HttpClient,
+    pub connections: ConnectionPool,
+    pub speed: Arc<SpeedTracker>,
+    pub events: Arc<dyn EventSink>,
+    /// Serializes choosing and writing final filenames.
+    pub finalize_lock: Arc<Mutex<()>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferOutcome {
+    Completed,
+    Paused,
+    Cancelled,
+}
+
+/// Runs one single-connection transfer until it finishes or is stopped.
+pub async fn run_transfer(
+    ctx: &TransferContext,
+    download: Download,
+    live: &LiveProgress,
+    mut stop: watch::Receiver<StopSignal>,
+) -> Result<TransferOutcome> {
+    let id = download.id.clone();
+    let dir = blocking({
+        let dir = PathBuf::from(&download.save_dir);
+        move || validate_download_dir(&dir)
+    })
+    .await?;
+    let url = validate_download_url(&download.url)?;
+
+    // Reuse a partial file only when the stored metadata allows resuming.
+    let stored = download.downloaded_bytes.max(0) as u64;
+    let stored_total = download.total_bytes.map(|t| t.max(0) as u64);
+    let existing = blocking({
+        let (dir, id) = (dir.clone(), id.clone());
+        move || open_temp_file(&dir, &id)
+    })
+    .await?;
+    let mut offset = 0;
+    let mut validator = None;
+    let mut partial = None;
+    if let Some((path, file)) = existing {
+        let len = file.metadata()?.len();
+        let candidate = stored.min(len);
+        if candidate > 0
+            && let ResumeDecision::Resume { if_range } =
+                decide_resume(&download, &stored_metadata(&download))
+        {
+            offset = candidate;
+            validator = Some(if_range);
+            partial = Some((path, file));
+        }
+    }
+
+    if offset > 0 && stored_total == Some(offset) {
+        drop(partial);
+        live.set_downloaded(offset);
+        live.set_total(stored_total);
+        finalize(ctx, &download, &dir, offset).await?;
+        return Ok(TransferOutcome::Completed);
+    }
+
+    let slot = tokio::select! {
+        slot = ctx.connections.acquire(&id) => slot?,
+        signal = stopped(&mut stop) => return Ok(outcome_of(signal)),
+    };
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::ACCEPT_ENCODING,
+        HeaderValue::from_static("identity"),
+    );
+    if let Some(validator) = &validator {
+        headers.insert(
+            header::RANGE,
+            HeaderValue::from_str(&format!("bytes={offset}-"))
+                .map_err(|e| VortexError::System(e.to_string()))?,
+        );
+        if let Ok(value) = HeaderValue::from_str(validator) {
+            headers.insert(header::IF_RANGE, value);
+        }
+    }
+
+    let mut response = tokio::select! {
+        r = ctx.http.send(Method::GET, &url, &headers) => r?,
+        signal = stopped(&mut stop) => return Ok(outcome_of(signal)),
+    };
+
+    if offset > 0 && response.status() == StatusCode::RANGE_NOT_SATISFIABLE {
+        // The stored offset no longer fits the resource; start over.
+        headers.remove(header::RANGE);
+        headers.remove(header::IF_RANGE);
+        offset = 0;
+        partial = None;
+        response = tokio::select! {
+            r = ctx.http.send(Method::GET, &url, &headers) => r?,
+            signal = stopped(&mut stop) => return Ok(outcome_of(signal)),
+        };
+    }
+
+    let status = response.status();
+    if let Some(encoding) = response.headers().get(header::CONTENT_ENCODING)
+        && !encoding.as_bytes().eq_ignore_ascii_case(b"identity")
+    {
+        return Err(VortexError::Network(
+            "the server sent an encoded response that cannot be stored as-is".into(),
+        ));
+    }
+    let mut remote = metadata_from(&response);
+    let total = match status {
+        StatusCode::OK => {
+            offset = 0;
+            partial = None;
+            remote.total_bytes
+        }
+        StatusCode::PARTIAL_CONTENT if offset > 0 => {
+            let total = match validate_partial(&response, &download, &remote, offset) {
+                Ok(total) => total,
+                Err(err) => {
+                    ctx.repo.checkpoint_stream(&id, 0).await?;
+                    return Err(err);
+                }
+            };
+            remote.etag = remote.etag.or_else(|| download.etag.clone());
+            remote.last_modified = remote
+                .last_modified
+                .or_else(|| download.last_modified.clone());
+            Some(total)
+        }
+        other => return Err(VortexError::HttpStatus(other.as_u16())),
+    };
+    if total.is_some_and(|t| t > i64::MAX as u64) {
+        return Err(VortexError::Network("the file is too large".into()));
+    }
+
+    if status == StatusCode::OK && !response.headers().contains_key(header::ACCEPT_RANGES) {
+        remote.accept_ranges = download.accept_ranges;
+    }
+
+    let (temp, file) = match partial {
+        Some(existing) => existing,
+        None => {
+            blocking({
+                let (dir, id) = (dir.clone(), id.clone());
+                move || {
+                    remove_temp_file(&dir, &id)?;
+                    create_temp_file(&dir, &id)
+                }
+            })
+            .await?
+        }
+    };
+    let mut file = tokio::fs::File::from_std(file);
+    file.set_len(offset).await?;
+    file.seek(SeekFrom::Start(offset)).await?;
+    let mut writer = BufWriter::with_capacity(WRITE_BUFFER, file);
+
+    ctx.repo
+        .begin_transfer(
+            &id,
+            &TransferMetadata {
+                final_url: remote.final_url.clone(),
+                temp_path: temp.to_string_lossy().into_owned(),
+                total_bytes: total.map(|t| t as i64),
+                content_type: remote.content_type.clone(),
+                etag: remote.etag.clone(),
+                last_modified: remote.last_modified.clone(),
+                accept_ranges: remote.accept_ranges,
+            },
+            offset as i64,
+        )
+        .await?;
+    live.set_total(total);
+    live.set_downloaded(offset);
+    ctx.events.state_changed(ChangeScope::Downloads);
+
+    let mut written = offset;
+    let mut last_checkpoint = Instant::now();
+    let result: Result<Option<StopSignal>> = async {
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                signal = stopped(&mut stop) => return Ok(Some(signal)),
+                chunk = response.chunk() => chunk.map_err(network_error)?,
+            };
+            let Some(chunk) = chunk else { return Ok(None) };
+            let len = chunk.len() as u64;
+            if total.is_some_and(|t| written + len > t) {
+                return Err(VortexError::Network(
+                    "the server sent more data than expected".into(),
+                ));
+            }
+            writer.write_all(&chunk).await?;
+            written += len;
+            live.set_downloaded(written);
+            ctx.speed.record(&id, len);
+            if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
+                checkpoint(ctx, &id, &mut writer, written).await?;
+                last_checkpoint = Instant::now();
+            }
+        }
+    }
+    .await;
+    drop(response);
+    drop(slot);
+
+    match result {
+        Ok(Some(StopSignal::Cancel)) => Ok(TransferOutcome::Cancelled),
+        Ok(Some(_)) => {
+            checkpoint(ctx, &id, &mut writer, written).await?;
+            Ok(TransferOutcome::Paused)
+        }
+        Err(err) => {
+            if !matches!(err, VortexError::Io(_)) {
+                let _ = checkpoint(ctx, &id, &mut writer, written).await;
+            }
+            Err(err)
+        }
+        Ok(None) => {
+            if total.is_some_and(|t| written != t) {
+                checkpoint(ctx, &id, &mut writer, written).await?;
+                return Err(VortexError::Network(
+                    "the connection closed before the download finished".into(),
+                ));
+            }
+            checkpoint(ctx, &id, &mut writer, written).await?;
+            drop(writer);
+            finalize(ctx, &download, &dir, written).await?;
+            Ok(TransferOutcome::Completed)
+        }
+    }
+}
+
+fn stored_metadata(d: &Download) -> RemoteMetadata {
+    RemoteMetadata {
+        final_url: d.final_url.clone().unwrap_or_else(|| d.url.clone()),
+        filename: d.filename.clone(),
+        total_bytes: d.total_bytes.map(|t| t.max(0) as u64),
+        content_type: d.content_type.clone(),
+        etag: d.etag.clone(),
+        last_modified: d.last_modified.clone(),
+        accept_ranges: d.accept_ranges,
+    }
+}
+
+/// Checks that a 206 response continues exactly where the partial file ends.
+fn validate_partial(
+    response: &Response,
+    stored: &Download,
+    remote: &RemoteMetadata,
+    offset: u64,
+) -> Result<u64> {
+    let invalid = |why: &str| VortexError::Network(format!("invalid resume response: {why}"));
+    let (start, end, total) = response
+        .headers()
+        .get(header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_content_range)
+        .ok_or_else(|| invalid("missing Content-Range"))?;
+    let total = total.ok_or_else(|| invalid("unknown total size"))?;
+    if start != offset || end + 1 != total {
+        return Err(invalid("unexpected byte range"));
+    }
+    if stored.total_bytes != Some(total as i64) {
+        return Err(invalid("file size changed"));
+    }
+    if let (Some(old), Some(new)) = (&stored.etag, &remote.etag)
+        && old != new
+    {
+        return Err(invalid("ETag changed"));
+    }
+    if let Some(len) = response.content_length()
+        && len != total - offset
+    {
+        return Err(invalid("Content-Length does not match Content-Range"));
+    }
+    Ok(total)
+}
+
+/// Flushes data to disk before recording the offset, so the database never
+/// claims bytes that are not durable.
+async fn checkpoint(
+    ctx: &TransferContext,
+    id: &str,
+    writer: &mut BufWriter<tokio::fs::File>,
+    written: u64,
+) -> Result<()> {
+    writer.flush().await?;
+    writer.get_ref().sync_data().await?;
+    ctx.repo.checkpoint_stream(id, written as i64).await
+}
+
+async fn finalize(
+    ctx: &TransferContext,
+    download: &Download,
+    dir: &Path,
+    bytes: u64,
+) -> Result<()> {
+    let temp = crate::filesystem::temp::temp_path(dir, &download.id)?;
+    let digest = sha256_file(&temp).await?;
+    if let Some(expected) = &download.sha256_expected
+        && *expected != digest
+    {
+        // A corrupt file cannot be resumed; the next attempt starts over.
+        ctx.repo.checkpoint_stream(&download.id, 0).await?;
+        return Err(VortexError::InvalidState(
+            "SHA-256 checksum mismatch".into(),
+        ));
+    }
+    let _guard = ctx.finalize_lock.lock().await;
+    let filename = blocking({
+        let (dir, id, name) = (
+            dir.to_path_buf(),
+            download.id.clone(),
+            download.filename.clone(),
+        );
+        move || {
+            let name = unique_filename(&dir, &name)?;
+            finalize_temp_file(&dir, &id, &name)?;
+            Ok(name)
+        }
+    })
+    .await?;
+    ctx.repo
+        .complete_download(&download.id, &filename, bytes as i64, &digest)
+        .await?;
+    Ok(())
+}
+
+async fn stopped(stop: &mut watch::Receiver<StopSignal>) -> StopSignal {
+    match stop.wait_for(|s| *s != StopSignal::Run).await {
+        Ok(signal) => *signal,
+        Err(_) => StopSignal::Pause,
+    }
+}
+
+fn outcome_of(signal: StopSignal) -> TransferOutcome {
+    match signal {
+        StopSignal::Cancel => TransferOutcome::Cancelled,
+        _ => TransferOutcome::Paused,
+    }
+}
+
+pub async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| VortexError::System(e.to_string()))?
 }

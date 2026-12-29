@@ -12,7 +12,7 @@ describe("navigation", () => {
     render(
       <>
         <Sidebar />
-        <Header onInspect={() => {}} />
+        <Header onAdd={() => {}} />
       </>,
     );
     expect(NAV_ITEMS.map((i) => i.label)).toEqual([

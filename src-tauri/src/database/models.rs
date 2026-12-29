@@ -107,6 +107,18 @@ pub struct NewDownload {
     pub max_connections: i64,
 }
 
+/// Metadata taken from the response that starts a transfer.
+#[derive(Debug, Clone)]
+pub struct TransferMetadata {
+    pub final_url: String,
+    pub temp_path: String,
+    pub total_bytes: Option<i64>,
+    pub content_type: Option<String>,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub accept_ranges: bool,
+}
+
 #[derive(Debug, Clone, FromRow, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadSegment {

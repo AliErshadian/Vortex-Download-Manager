@@ -26,11 +26,12 @@ const download: DownloadView = {
 
 describe("DownloadCard", () => {
   it("shows progress and wires supported actions", () => {
-    const actions = { cancel: vi.fn(), openFile: vi.fn(), openFolder: vi.fn() };
-    render(<DownloadCard download={download} capabilities={{ transfers: false }} actions={actions} />);
+    const actions = { cancel: vi.fn(), openFile: vi.fn(), openFolder: vi.fn(), pause: vi.fn(), resume: vi.fn() };
+    render(<DownloadCard download={download} actions={actions} />);
     expect(screen.getByText("50%")).toBeTruthy();
     expect(screen.getByText("0 connections")).toBeTruthy();
-    expect((screen.getByLabelText("Resume") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(screen.getByLabelText("Resume"));
+    expect(actions.resume).toHaveBeenCalledWith("d1");
     expect((screen.getByLabelText("Open file") as HTMLButtonElement).disabled).toBe(true);
     fireEvent.click(screen.getByLabelText("Cancel"));
     fireEvent.click(screen.getByLabelText("Open folder"));

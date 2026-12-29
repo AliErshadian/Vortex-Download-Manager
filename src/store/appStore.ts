@@ -1,6 +1,16 @@
 import { create } from "zustand";
 import { api, errorMessage } from "@/services/api";
-import type { AppInfo, Category, ChangeScope, DashboardSnapshot, PageId, SpeedSample, Telemetry } from "@/types";
+import type {
+  AppInfo,
+  Category,
+  ChangeScope,
+  DashboardSnapshot,
+  DownloadProgress,
+  DownloadView,
+  PageId,
+  SpeedSample,
+  Telemetry,
+} from "@/types";
 
 export const SPEED_HISTORY_LEN = 60;
 
@@ -15,6 +25,8 @@ interface AppState {
   error: string | null;
   notice: string | null;
   revisions: Record<ChangeScope, number>;
+  progress: Record<string, DownloadProgress>;
+  pushProgress: (updates: DownloadProgress[]) => void;
   navigate: (page: PageId) => void;
   loadDashboard: () => Promise<void>;
   loadCategories: () => Promise<void>;
@@ -31,6 +43,12 @@ export function mergeHistory(history: SpeedSample[], sample: SpeedSample): Speed
   return [...history, sample].slice(-SPEED_HISTORY_LEN);
 }
 
+/** Overlays the latest live progress on a running download. */
+export function withProgress(download: DownloadView, progress: DownloadProgress | undefined): DownloadView {
+  if (!progress || (download.status !== "downloading" && download.status !== "connecting")) return download;
+  return { ...download, ...progress };
+}
+
 export const useAppStore = create<AppState>((set, get) => ({
   page: "dashboard",
   dashboard: null,
@@ -42,6 +60,9 @@ export const useAppStore = create<AppState>((set, get) => ({
   error: null,
   notice: null,
   revisions: { downloads: 0, categories: 0, settings: 0 },
+  progress: {},
+
+  pushProgress: (updates) => set({ progress: Object.fromEntries(updates.map((u) => [u.id, u])) }),
 
   navigate: (page) => set({ page }),
 
@@ -92,6 +113,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   applyChange: (scope) => {
     set((s) => ({ revisions: { ...s.revisions, [scope]: s.revisions[scope] + 1 } }));
     if (scope === "downloads") {
+      set({ progress: {} });
       void get().loadDashboard();
       void get().loadCategories();
     } else if (scope === "categories") {

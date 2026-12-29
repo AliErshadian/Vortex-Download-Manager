@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { mergeHistory, SPEED_HISTORY_LEN, useAppStore } from "./appStore";
+import type { DownloadView } from "@/types";
+import { mergeHistory, SPEED_HISTORY_LEN, useAppStore, withProgress } from "./appStore";
 
 describe("appStore", () => {
+  it("overlays live progress only on running downloads", () => {
+    const base = { id: "a", status: "downloading", downloadedBytes: 0 } as DownloadView;
+    const live = { id: "a", downloadedBytes: 50, totalBytes: 100, progress: 0.5, speed: 10, etaSeconds: 5, activeConnections: 1 };
+    expect(withProgress(base, live).downloadedBytes).toBe(50);
+    const paused = { ...base, status: "paused" as const };
+    expect(withProgress(paused, live)).toBe(paused);
+  });
+
   it("keeps a bounded, ordered speed history", () => {
     let history = [] as ReturnType<typeof mergeHistory>;
     for (let i = 1; i <= SPEED_HISTORY_LEN + 10; i++) {

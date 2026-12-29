@@ -1,7 +1,9 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  AddDownload,
   AppInfo,
+  DownloadProgress,
   AppSettings,
   Category,
   ChangeScope,
@@ -53,6 +55,9 @@ export const api = {
   dashboard: () => call<DashboardSnapshot>("get_dashboard"),
   downloads: (filter: DownloadFilter) => call<DownloadView[]>("list_downloads", { filter }),
   inspectUrl: (url: string) => call<TransferPlan>("inspect_url", { url }),
+  addDownload: (download: AddDownload) => call<DownloadView>("add_download", { download }),
+  pauseDownload: (id: string) => call<DownloadView>("pause_download", { id }),
+  resumeDownload: (id: string) => call<DownloadView>("resume_download", { id }),
   cancelDownload: (id: string) => call<DownloadView>("cancel_download", { id }),
   openFile: (id: string) => call<void>("open_download_file", { id }),
   openFolder: (id: string) => call<void>("open_download_folder", { id }),
@@ -72,4 +77,8 @@ export function onTelemetry(handler: (t: Telemetry) => void): Promise<UnlistenFn
 
 export function onStateChanged(handler: (scope: ChangeScope) => void): Promise<UnlistenFn> {
   return listen<{ scope: ChangeScope }>("vortex://state-changed", (e) => handler(e.payload.scope));
+}
+
+export function onProgress(handler: (updates: DownloadProgress[]) => void): Promise<UnlistenFn> {
+  return listen<DownloadProgress[]>("vortex://progress", (e) => handler(e.payload));
 }

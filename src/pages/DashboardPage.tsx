@@ -7,7 +7,7 @@ import { TrafficChart } from "@/components/TrafficChart";
 import { EmptyState, ErrorBanner, Loading, Panel, StatusBadge } from "@/components/ui";
 import { useDownloadActions } from "@/hooks/useDownloadActions";
 import { formatBytes, formatDateTime, formatSpeed } from "@/services/format";
-import { useAppStore } from "@/store/appStore";
+import { useAppStore, withProgress } from "@/store/appStore";
 
 export function DashboardPage() {
   const dashboard = useAppStore((s) => s.dashboard);
@@ -17,11 +17,13 @@ export function DashboardPage() {
   const history = useAppStore((s) => s.speedHistory);
   const categories = useAppStore((s) => s.categories);
   const navigate = useAppStore((s) => s.navigate);
+  const progress = useAppStore((s) => s.progress);
   const actions = useDownloadActions();
 
   if (!dashboard) return error ? <ErrorBanner message={error} onRetry={() => void reload()} /> : <Loading />;
 
   const { counts, traffic } = dashboard;
+  const liveDelta = dashboard.active.reduce((sum, d) => sum + (withProgress(d, progress[d.id]).downloadedBytes - d.downloadedBytes), 0);
   const categoryOf = (id: string | null) => categories.find((c) => c.id === id);
   const peak = history.reduce((m, s) => Math.max(m, s.download), 0);
   const weekDown = traffic.reduce((sum, t) => sum + t.downloaded, 0);
@@ -33,7 +35,7 @@ export function DashboardPage() {
       <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
         <StatCard label="Total Downloads" value={counts.total.toLocaleString()} hint={`${counts.completed} completed · ${counts.failed} failed`} icon={List} tone="#8b7cff" />
         <StatCard label="Active Downloads" value={counts.active.toLocaleString()} hint={`${counts.queued} queued · ${counts.paused} paused`} icon={Activity} tone="#22d3ee" />
-        <StatCard label="Downloaded Data" value={formatBytes(counts.downloadedBytes)} hint="Across all downloads" icon={HardDrive} tone="#34d399" />
+        <StatCard label="Downloaded Data" value={formatBytes(Math.max(0, counts.downloadedBytes + liveDelta))} hint="Across all downloads" icon={HardDrive} tone="#34d399" />
         <StatCard label="Current Download Speed" value={formatSpeed(speed)} hint={`Peak ${formatSpeed(peak)} in the last minute`} icon={Gauge} tone="#fbbf24" />
       </div>
 
@@ -70,7 +72,7 @@ export function DashboardPage() {
           ) : (
             <div className="space-y-3">
               {dashboard.active.map((d) => (
-                <DownloadCard key={d.id} download={d} category={categoryOf(d.categoryId)} capabilities={dashboard.capabilities} actions={actions} />
+                <DownloadCard key={d.id} download={withProgress(d, progress[d.id])} category={categoryOf(d.categoryId)} actions={actions} />
               ))}
             </div>
           )}
@@ -87,7 +89,7 @@ export function DashboardPage() {
             <EmptyState compact icon={Inbox} title="Nothing downloaded yet" description="Your most recent downloads will be listed here." />
           ) : (
             <ul className="-mx-2 space-y-1">
-              {dashboard.recent.map((d) => (
+              {dashboard.recent.map((r) => withProgress(r, progress[r.id])).map((d) => (
                 <li key={d.id} className="flex items-center gap-3 rounded-xl px-2 py-2 transition-colors hover:bg-white/[0.03]">
                   <FileIcon category={categoryOf(d.categoryId)} />
                   <div className="min-w-0 flex-1">
