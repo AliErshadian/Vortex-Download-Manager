@@ -14,11 +14,12 @@ use url::Url;
 use super::connection::ConnectionGuard;
 use super::downloader::{
     CHECKPOINT_INTERVAL, LiveProgress, StopSignal, TransferContext, TransferOutcome, blocking,
-    finalize, outcome_of, stopped,
+    finalize, finalize_with, outcome_of, stopped,
 };
 use super::segment::{Layout, MIN_SEGMENT_BYTES, Segment};
 use crate::database::models::{Download, TransferMetadata};
 use crate::events::ChangeScope;
+use crate::filesystem::checksum::StreamingHash;
 use crate::filesystem::temp::{create_temp_file, remove_temp_file};
 use crate::network::headers::validate_range_response;
 use crate::network::http::{RemoteMetadata, metadata_from, network_error};
@@ -80,6 +81,7 @@ struct Shared {
     layout: Arc<Mutex<Layout>>,
     live: Arc<LiveProgress>,
     workers: Mutex<u32>,
+    hash: Mutex<Option<StreamingHash>>,
 }
 
 impl Shared {
@@ -245,6 +247,7 @@ pub async fn run_segmented(
         layout,
         live: live.clone(),
         workers: Mutex::new(0),
+        hash: Mutex::new(Some(StreamingHash::start(temp.clone()))),
     });
 
     let (halt_tx, halt_rx) = watch::channel(false);
@@ -296,22 +299,19 @@ pub async fn run_segmented(
         }
     }
 
-    if signal == Some(StopSignal::Cancel) {
-        return Ok(SegmentedStart::Done(TransferOutcome::Cancelled));
+    let hash = shared
+        .hash
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .expect("hash");
+    if signal.is_some() || failure.is_some() {
+        hash.stop().await;
+        return finish_stopped(&shared, &id, signal, failure).await;
     }
-    if let Some(err) = failure {
-        if matches!(err, VortexError::InvalidRange(_)) {
-            ctx.repo.reset_progress(&id).await?;
-        } else if !matches!(err, VortexError::Io(_)) {
-            let _ = checkpoint(&shared).await;
-        }
-        return Err(err);
-    }
+    hash.advance(total);
     checkpoint(&shared).await?;
-    if let Some(s) = signal {
-        return Ok(SegmentedStart::Done(outcome_of(s)));
-    }
-
+    let digest = hash.finish(total).await?;
     // Verify assembly before the file is moved into place.
     {
         let layout = shared.layout();
@@ -330,8 +330,33 @@ pub async fn run_segmented(
         ));
     }
     drop(shared);
-    finalize(ctx, download, dir, total).await?;
+    finalize_with(ctx, download, dir, total, Some(digest)).await?;
     Ok(SegmentedStart::Done(TransferOutcome::Completed))
+}
+
+async fn finish_stopped(
+    shared: &Shared,
+    id: &str,
+    signal: Option<StopSignal>,
+    failure: Option<VortexError>,
+) -> Result<SegmentedStart> {
+    let ctx = &shared.ctx;
+    let id = id.to_string();
+    if signal == Some(StopSignal::Cancel) {
+        return Ok(SegmentedStart::Done(TransferOutcome::Cancelled));
+    }
+    if let Some(err) = failure {
+        if matches!(err, VortexError::InvalidRange(_)) {
+            ctx.repo.reset_progress(&id).await?;
+        } else if !matches!(err, VortexError::Io(_)) {
+            let _ = checkpoint(shared).await;
+        }
+        return Err(err);
+    }
+    checkpoint(shared).await?;
+    Ok(SegmentedStart::Done(outcome_of(
+        signal.unwrap_or(StopSignal::Pause),
+    )))
 }
 
 async fn checkpoint(shared: &Shared) -> Result<()> {
@@ -543,7 +568,20 @@ impl<'a> SegmentWriter<'a> {
         self.offset += buf.len() as u64;
         buf.clear();
         self.buf = buf;
-        self.shared.layout().mark_flushed(self.id, self.offset);
+        let prefix = {
+            let mut layout = self.shared.layout();
+            layout.mark_flushed(self.id, self.offset);
+            layout.flushed_prefix()
+        };
+        if let Some(hash) = self
+            .shared
+            .hash
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            hash.advance(prefix);
+        }
         Ok(())
     }
 }

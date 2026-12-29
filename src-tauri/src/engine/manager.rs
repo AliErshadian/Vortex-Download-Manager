@@ -262,6 +262,7 @@ pub struct ManagerState {
     background: std::sync::Mutex<Option<JoinHandle<()>>>,
     traffic_lock: Mutex<()>,
     browser: crate::browser::BrowserBridge,
+    timeouts: std::sync::Mutex<crate::network::http::Timeouts>,
 }
 
 impl DownloadManager {
@@ -289,6 +290,7 @@ impl DownloadManager {
             background: std::sync::Mutex::default(),
             traffic_lock: Mutex::new(()),
             browser: crate::browser::BrowserBridge::default(),
+            timeouts: std::sync::Mutex::default(),
         }));
         if settings.proxy.is_some() || !settings.user_agent.is_empty() {
             let http = manager
@@ -1321,15 +1323,31 @@ impl DownloadManager {
         self.settings().await
     }
 
+    /// Overrides network timeouts; used by tests to shorten waits.
+    #[doc(hidden)]
+    pub async fn set_timeouts(&self, timeouts: crate::network::http::Timeouts) -> Result<()> {
+        *self.timeouts.lock().unwrap_or_else(|e| e.into_inner()) = timeouts;
+        let settings = self.runtime.read().await.settings.clone();
+        let http = self.build_client(&settings).await?;
+        self.runtime.write().await.http = Some(http);
+        Ok(())
+    }
+
     async fn build_client(&self, settings: &AppSettings) -> Result<HttpClient> {
+        let timeouts = *self.timeouts.lock().unwrap_or_else(|e| e.into_inner());
         let Some(proxy) = &settings.proxy else {
-            return HttpClient::with_user_agent(None, None, &settings.user_agent);
+            return HttpClient::with_options(None, None, &settings.user_agent, timeouts);
         };
         let password = match self.repo.secret(PROXY_PASSWORD_KEY).await? {
             Some(sealed) => Some(self.vault().await?.unseal(PROXY_PASSWORD_KEY, &sealed)?),
             None => None,
         };
-        HttpClient::with_user_agent(Some(proxy), password.as_ref(), &settings.user_agent)
+        HttpClient::with_options(
+            Some(proxy),
+            password.as_ref(),
+            &settings.user_agent,
+            timeouts,
+        )
     }
 
     async fn vault(&self) -> Result<Arc<CredentialVault>> {

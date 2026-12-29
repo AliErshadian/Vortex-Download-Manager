@@ -17,6 +17,14 @@ pub struct SpeedMeter {
 
 impl SpeedMeter {
     pub fn record(&mut self, at: Instant, bytes: u64) {
+        // Merge samples that fall in the same 10 ms bucket.
+        if let Some((last, total)) = self.samples.back_mut()
+            && at.saturating_duration_since(*last) < Duration::from_millis(10)
+        {
+            *total += bytes;
+            self.bytes += bytes;
+            return;
+        }
         self.samples.push_back((at, bytes));
         self.bytes += bytes;
         self.evict(at);

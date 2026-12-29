@@ -5,8 +5,22 @@ use crate::utils::{Result, VortexError};
 
 #[cfg(unix)]
 const PROTECTED_ROOTS: &[&str] = &[
-    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/sbin", "/sys", "/usr", "/System",
+    "/bin",
+    "/boot",
+    "/dev",
+    "/etc",
+    "/lib",
+    "/lib64",
+    "/proc",
+    "/sbin",
+    "/sys",
+    "/usr",
+    "/System",
     "/Library",
+    "/private/etc",
+    "/private/var/db",
+    "/Applications",
+    "/cores",
 ];
 
 /// Validates a user-chosen download directory and returns its canonical form.

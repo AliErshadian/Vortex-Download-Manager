@@ -1,0 +1,21 @@
+scenario,client,median_seconds,mib_per_second
+"per-connection cap 4 MiB/s, 40 ms latency",curl,8.022,4.0
+"per-connection cap 4 MiB/s, 40 ms latency",reqwest,8.017,4.0
+"per-connection cap 4 MiB/s, 40 ms latency",vortex-1,8.109,3.9
+"per-connection cap 4 MiB/s, 40 ms latency",vortex-4,2.125,15.1
+"per-connection cap 4 MiB/s, 40 ms latency",vortex-8,1.147,27.9
+"per-connection 8 MiB/s, link 32 MiB/s, 20 ms",curl,8.006,8.0
+"per-connection 8 MiB/s, link 32 MiB/s, 20 ms",reqwest,8.001,8.0
+"per-connection 8 MiB/s, link 32 MiB/s, 20 ms",vortex-1,8.080,7.9
+"per-connection 8 MiB/s, link 32 MiB/s, 20 ms",vortex-4,2.108,30.4
+"per-connection 8 MiB/s, link 32 MiB/s, 20 ms",vortex-8,2.115,30.3
+"shared link 16 MiB/s only, 20 ms",curl,2.006,15.9
+"shared link 16 MiB/s only, 20 ms",reqwest,2.003,16.0
+"shared link 16 MiB/s only, 20 ms",vortex-1,2.098,15.3
+"shared link 16 MiB/s only, 20 ms",vortex-4,2.060,15.5
+"shared link 16 MiB/s only, 20 ms",vortex-8,2.053,15.6
+"unthrottled loopback",curl,0.244,1051.0
+"unthrottled loopback",reqwest,0.219,1167.3
+"unthrottled loopback",vortex-1,0.505,506.9
+"unthrottled loopback",vortex-4,0.472,542.3
+"unthrottled loopback",vortex-8,0.551,464.3

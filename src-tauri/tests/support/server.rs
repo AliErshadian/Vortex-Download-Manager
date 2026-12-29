@@ -39,6 +39,9 @@ pub struct Resource {
     pub max_parallel: Option<usize>,
     /// Extra delay per chunk for the first segment of the file.
     pub slow_start_delay: Duration,
+    /// Stop sending after this many body bytes on the next GET but keep the
+    /// connection open.
+    pub stall_after: Option<usize>,
 }
 
 impl Resource {
@@ -60,6 +63,7 @@ impl Resource {
             range_etag: None,
             max_parallel: None,
             slow_start_delay: Duration::ZERO,
+            stall_after: None,
         }
     }
 }
@@ -187,6 +191,7 @@ async fn handle(mut socket: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
             && let Some(r) = st.resources.get_mut(&path)
         {
             r.drop_after = None;
+            r.stall_after = None;
         }
         found
     };
@@ -319,6 +324,12 @@ async fn handle(mut socket: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
     };
     if let Some(limit) = res.drop_after {
         body = &body[..limit.min(body.len())];
+    }
+    if let Some(limit) = res.stall_after {
+        socket.write_all(&body[..limit.min(body.len())]).await?;
+        socket.flush().await?;
+        tokio::time::sleep(Duration::from_secs(120)).await;
+        return Ok(());
     }
     for chunk in body.chunks(16 * 1024) {
         socket.write_all(chunk).await?;

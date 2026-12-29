@@ -164,6 +164,16 @@ impl Layout {
         self.segments.iter().map(|s| s.pos - s.start).sum()
     }
 
+    /// Length of the contiguous written prefix at the start of the file.
+    pub fn flushed_prefix(&self) -> u64 {
+        for s in &self.segments {
+            if s.flushed < s.end {
+                return s.flushed;
+            }
+        }
+        self.total
+    }
+
     pub fn is_complete(&self) -> bool {
         self.segments.iter().all(Segment::is_done)
     }

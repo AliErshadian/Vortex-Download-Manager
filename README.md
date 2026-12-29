@@ -2,7 +2,7 @@
 
 VORTEX is a cross-platform desktop download manager built with Tauri 2, Rust and React.
 
-This repository currently contains **Phases 1 to 5**: the segmented download engine, queue, retries, scheduling, speed limiting, the advanced features and settings, desktop notifications and a browser integration API.
+VORTEX downloads files over several connections, queues and schedules downloads, retries failures, limits bandwidth and can accept downloads from a paired browser extension.
 
 ## Requirements
 
@@ -32,3 +32,32 @@ cargo clippy --all-targets
 See [docs/architecture.md](docs/architecture.md) for the design and [docs/browser-integration.md](docs/browser-integration.md) for the extension API.
 
 For manual testing, `cargo run --example test_server` in `src-tauri` serves a few throttled files on `127.0.0.1:8765`.
+
+## Benchmark
+
+```bash
+npm run bench            # 3 runs per scenario
+npm run bench -- 1       # 1 run per scenario
+```
+
+The benchmark compares VORTEX with `curl` and a plain single-connection `reqwest` download against a local server that simulates latency and bandwidth limits.
+
+## Packaging
+
+| Platform | Command |
+| --- | --- |
+| Linux | `npm run build:linux` (deb and AppImage) |
+| Windows | `npm run build:windows` (NSIS installer) |
+| Windows from Linux | `npm run build:windows-cross` |
+| macOS | `npm run build:macos` (app and dmg) |
+
+Packages are written to `src-tauri/target/release/bundle`.
+
+Cross-compiling the Windows installer from Linux needs `nsis`, `lld`, `llvm` and `clang`, plus:
+
+```bash
+cargo install --locked cargo-xwin
+rustup target add x86_64-pc-windows-msvc
+```
+
+macOS builds must run on a Mac with the Xcode command line tools. `.github/workflows/release.yml` builds all three platforms on GitHub Actions.

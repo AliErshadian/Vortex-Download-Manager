@@ -20,7 +20,7 @@ use super::speed::SpeedTracker;
 use crate::database::Repository;
 use crate::database::models::{Category, Download, TransferMetadata};
 use crate::events::{ChangeScope, EventSink};
-use crate::filesystem::checksum::sha256_file;
+use crate::filesystem::checksum::{StreamingHash, sha256_file};
 use crate::filesystem::filename::extension;
 use crate::filesystem::filetype::{sniff_file, with_mime_extension};
 use crate::filesystem::paths::{unique_filename, validate_download_dir};
@@ -417,6 +417,9 @@ pub async fn run_transfer(
 
     let mut written = offset;
     let mut last_checkpoint = Instant::now();
+    let hash = StreamingHash::start(temp.clone());
+    hash.advance(offset);
+    let mut hashed_to = offset;
     let result: Result<Option<StopSignal>> = async {
         loop {
             let chunk = tokio::select! {
@@ -444,6 +447,11 @@ pub async fn run_transfer(
                 written += n;
                 live.set_downloaded(written);
                 ctx.speed.record(&id, n);
+                if written - hashed_to >= 1024 * 1024 {
+                    writer.flush().await?;
+                    hash.advance(written);
+                    hashed_to = written;
+                }
                 if last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL {
                     checkpoint(ctx, &id, &mut writer, written).await?;
                     last_checkpoint = Instant::now();
@@ -455,7 +463,20 @@ pub async fn run_transfer(
     drop(response);
     drop(slot);
 
-    match result {
+    let outcome = match result {
+        Ok(None) if total.is_none_or(|t| written == t) => {
+            writer.flush().await?;
+            hash.advance(written);
+            checkpoint(ctx, &id, &mut writer, written).await?;
+            drop(writer);
+            let digest = hash.finish(written).await?;
+            finalize_with(ctx, &download, &dir, written, Some(digest)).await?;
+            return Ok(TransferOutcome::Completed);
+        }
+        other => other,
+    };
+    hash.stop().await;
+    match outcome {
         Ok(Some(StopSignal::Cancel)) => Ok(TransferOutcome::Cancelled),
         Ok(Some(_)) => {
             checkpoint(ctx, &id, &mut writer, written).await?;
@@ -468,16 +489,10 @@ pub async fn run_transfer(
             Err(err)
         }
         Ok(None) => {
-            if total.is_some_and(|t| written != t) {
-                checkpoint(ctx, &id, &mut writer, written).await?;
-                return Err(VortexError::Network(
-                    "the connection closed before the download finished".into(),
-                ));
-            }
             checkpoint(ctx, &id, &mut writer, written).await?;
-            drop(writer);
-            finalize(ctx, &download, &dir, written).await?;
-            Ok(TransferOutcome::Completed)
+            Err(VortexError::Network(
+                "the connection closed before the download finished".into(),
+            ))
         }
     }
 }
@@ -531,9 +546,22 @@ pub(super) async fn finalize(
     dir: &Path,
     bytes: u64,
 ) -> Result<()> {
+    finalize_with(ctx, download, dir, bytes, None).await
+}
+
+pub(super) async fn finalize_with(
+    ctx: &TransferContext,
+    download: &Download,
+    dir: &Path,
+    bytes: u64,
+    digest: Option<String>,
+) -> Result<()> {
     let tmp = temp_root(download);
     let temp = crate::filesystem::temp::temp_path(&tmp, &download.id)?;
-    let digest = sha256_file(&temp).await?;
+    let digest = match digest {
+        Some(d) => d,
+        None => sha256_file(&temp).await?,
+    };
     if let Some(expected) = &download.sha256_expected
         && *expected != digest
     {

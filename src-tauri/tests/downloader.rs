@@ -1288,9 +1288,9 @@ async fn http_auth_is_used_and_stored_encrypted() {
             .request_headers
             .contains("authorization")
     );
-    server.update("/auth.bin", |r| r.chunk_delay = Duration::ZERO);
     f.wait_progress(&view.id, 64 * 1024).await;
     f.manager.pause_download(&view.id).await.unwrap();
+    server.update("/auth.bin", |r| r.chunk_delay = Duration::ZERO);
     f.manager.resume_download(&view.id).await.unwrap();
     f.wait_for(&view.id, DownloadStatus::Completed).await;
     assert_eq!(
@@ -1621,4 +1621,171 @@ async fn browser_bridge_is_authenticated_and_confirmed() {
     assert_eq!(status, 201);
     f.configure(|s| s.browser_integration = false).await;
     assert!(!f.manager.browser_status().await.running);
+}
+
+// ---- Network failures, concurrency and proxies ---------------------------
+
+#[path = "support/proxy.rs"]
+mod proxy;
+
+use vortex_lib::network::http::Timeouts;
+use vortex_lib::network::proxy::ProxyConfig;
+
+fn closed_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+#[tokio::test]
+async fn network_failure_is_reported() {
+    let f = Fixture::new().await;
+    f.configure(|s| s.max_retries = 0).await;
+    let url = format!("http://127.0.0.1:{}/gone.bin", closed_port());
+    let err = f
+        .manager
+        .add_download(AddDownload {
+            url,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "network");
+
+    // The server disappears while a download is paused.
+    let server = TestServer::start().await;
+    let url = server.add("/vanish.bin", slow(4 * MIB));
+    let id = f.add(&url).await;
+    f.wait_progress(&id, 32 * 1024).await;
+    f.manager.pause_download(&id).await.unwrap();
+    drop(server);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    f.manager.resume_download(&id).await.unwrap();
+    let d = f.wait_for(&id, DownloadStatus::Failed).await;
+    assert!(d.error_message.unwrap().contains("connect"));
+    assert!(d.downloaded_bytes > 0);
+}
+
+#[tokio::test]
+async fn stalled_connection_times_out_and_recovers() {
+    let server = TestServer::start().await;
+    let res = Resource {
+        stall_after: Some(100_000),
+        ..Resource::new(600_000)
+    };
+    let body = res.body.clone();
+    let url = server.add("/stall.bin", res);
+    let f = Fixture::new().await;
+    f.manager
+        .set_timeouts(Timeouts {
+            connect: Duration::from_secs(2),
+            read: Duration::from_millis(300),
+        })
+        .await
+        .unwrap();
+    let id = f.add(&url).await;
+    let d = f.wait_for(&id, DownloadStatus::Completed).await;
+    assert_eq!(d.retry_count, 1);
+    assert_eq!(server.gets()[1].range.as_deref(), Some("bytes=100000-"));
+    assert_eq!(
+        std::fs::read(f.downloads().join("stall.bin")).unwrap(),
+        *body
+    );
+    let history = f.manager.history().await.unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|h| h.event == "retry" && h.detail.as_deref().unwrap_or("").contains("timed out"))
+    );
+}
+
+#[tokio::test]
+async fn concurrent_downloads_run_together_within_limit() {
+    let server = TestServer::start().await;
+    let f = Fixture::new().await;
+    f.configure(|s| s.max_concurrent_downloads = 3).await;
+    let mut ids = Vec::new();
+    let mut bodies = Vec::new();
+    for i in 0..6 {
+        let res = Resource {
+            chunk_delay: Duration::from_millis(5),
+            ..Resource::new(512 * 1024 + i)
+        };
+        bodies.push(res.body.clone());
+        ids.push(f.add(&server.add(&format!("/par{i}.bin"), res)).await);
+    }
+    let mut most = 0;
+    for _ in 0..100 {
+        most = most.max(f.manager.publish_progress().len());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(most, 3);
+    for (i, id) in ids.iter().enumerate() {
+        f.wait_for(id, DownloadStatus::Completed).await;
+        assert_eq!(
+            std::fs::read(f.downloads().join(format!("par{i}.bin"))).unwrap(),
+            *bodies[i]
+        );
+    }
+}
+
+#[tokio::test]
+async fn downloads_through_authenticated_http_proxy() {
+    let server = TestServer::start().await;
+    let proxy = proxy::TestProxy::http(Some("Basic dXNlcjpwYXNz")).await;
+    let res = Resource::new(4 * MIB);
+    let body = res.body.clone();
+    let url = server.add("/proxied.bin", res);
+    let f = Fixture::new().await;
+    f.configure(|s| {
+        s.max_retries = 0;
+        s.proxy = Some(ProxyConfig {
+            url: format!("http://{}", proxy.addr),
+            username: Some("user".into()),
+        });
+    })
+    .await;
+    assert!(f.manager.inspect_url(&url).await.is_err());
+    let view = f
+        .manager
+        .set_proxy_password(Some("pass".into()))
+        .await
+        .unwrap();
+    assert!(view.has_proxy_password);
+    let id = add_with(&f, &url, 4).await;
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert_eq!(
+        std::fs::read(f.downloads().join("proxied.bin")).unwrap(),
+        *body
+    );
+    let seen = proxy.seen();
+    assert!(seen.iter().any(|r| r.starts_with("HEAD ")));
+    assert!(seen.iter().filter(|r| r.starts_with("GET ")).count() >= 4);
+    assert_eq!(seen.len(), server.requests().len());
+}
+
+#[tokio::test]
+async fn downloads_through_socks5_proxy() {
+    let server = TestServer::start().await;
+    let proxy = proxy::TestProxy::socks5().await;
+    let res = Resource::new(MIB);
+    let body = res.body.clone();
+    let url = server.add("/socks.bin", res);
+    let f = Fixture::new().await;
+    f.configure(|s| {
+        s.proxy = Some(ProxyConfig {
+            url: format!("socks5://{}", proxy.addr),
+            username: None,
+        })
+    })
+    .await;
+    let id = f.add(&url).await;
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert_eq!(
+        std::fs::read(f.downloads().join("socks.bin")).unwrap(),
+        *body
+    );
+    assert_eq!(proxy.seen().len(), server.requests().len());
 }

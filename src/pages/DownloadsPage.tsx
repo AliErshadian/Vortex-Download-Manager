@@ -71,7 +71,7 @@ export function DownloadsPage({ filter }: { filter: DownloadFilter }) {
 
   const importButton = (
     <button
-      className="btn-ghost"
+      className="btn-ghost h-8 px-2.5 text-xs"
       onClick={() =>
         void bulk(async () => {
           const r = await api.importDownloads();
@@ -100,8 +100,8 @@ export function DownloadsPage({ filter }: { filter: DownloadFilter }) {
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center gap-2">
-        <div className="relative min-w-48 flex-1">
+      <div className="flex items-center gap-2">
+        <div className="relative min-w-0 flex-1">
           <Search className="absolute top-1/2 left-3 size-4 -translate-y-1/2 text-faint" />
           <input
             className="input pl-9"
@@ -112,7 +112,7 @@ export function DownloadsPage({ filter }: { filter: DownloadFilter }) {
           />
         </div>
         <select
-          className="input w-40"
+          className="input w-40 shrink-0"
           aria-label="Filter by category"
           value={category}
           onChange={(e) => setCategory(e.target.value)}
@@ -126,7 +126,7 @@ export function DownloadsPage({ filter }: { filter: DownloadFilter }) {
           <option value="none">Uncategorized</option>
         </select>
         <select
-          className="input w-36"
+          className="input w-36 shrink-0"
           aria-label="Sort"
           value={sort}
           onChange={(e) => setSort(e.target.value as SortKey)}
@@ -137,10 +137,15 @@ export function DownloadsPage({ filter }: { filter: DownloadFilter }) {
           <option value="newest">Newest</option>
           <option value="oldest">Oldest</option>
         </select>
+      </div>
+      <div className="flex flex-wrap items-center gap-2" role="toolbar" aria-label="Download actions">
+        <p className="mr-auto text-xs text-faint">
+          Showing {visible.length} of {data.length}
+        </p>
         {(filter === "all" || filter === "active") && (
           <>
             <button
-              className="btn-ghost"
+              className="btn-ghost h-8 px-2.5 text-xs"
               disabled={!counts || counts.active + counts.queued === 0}
               onClick={() => void bulk(async () => `Paused ${await api.pauseAll()}`)}
             >
@@ -148,7 +153,7 @@ export function DownloadsPage({ filter }: { filter: DownloadFilter }) {
               Pause all
             </button>
             <button
-              className="btn-ghost"
+              className="btn-ghost h-8 px-2.5 text-xs"
               disabled={!counts?.paused}
               onClick={() => void bulk(async () => `Resumed ${await api.resumeAll()}`)}
             >
@@ -159,7 +164,7 @@ export function DownloadsPage({ filter }: { filter: DownloadFilter }) {
         )}
         {(filter === "all" || filter === "failed") && (
           <button
-            className="btn-ghost"
+            className="btn-ghost h-8 px-2.5 text-xs"
             disabled={!counts?.failed}
             onClick={() => void bulk(async () => `Retrying ${await api.retryFailed()}`)}
           >
@@ -169,7 +174,7 @@ export function DownloadsPage({ filter }: { filter: DownloadFilter }) {
         )}
         {(filter === "all" || filter === "completed") && (
           <button
-            className="btn-ghost"
+            className="btn-ghost h-8 px-2.5 text-xs"
             disabled={!counts || counts.completed + counts.cancelled === 0}
             onClick={() => void bulk(async () => `Cleared ${await api.clearFinished()} from the list`)}
           >
@@ -181,7 +186,7 @@ export function DownloadsPage({ filter }: { filter: DownloadFilter }) {
           <>
             {importButton}
             <button
-              className="btn-ghost"
+              className="btn-ghost h-8 px-2.5 text-xs"
               onClick={() =>
                 void bulk(async () => {
                   const n = await api.exportDownloads();
@@ -195,9 +200,6 @@ export function DownloadsPage({ filter }: { filter: DownloadFilter }) {
           </>
         )}
       </div>
-      <p className="text-xs text-faint">
-        Showing {visible.length} of {data.length}
-      </p>
       {visible.length === 0 ? (
         <div className="panel">
           <EmptyState compact icon={Search} title="No matches" description="Try a different search or category." />

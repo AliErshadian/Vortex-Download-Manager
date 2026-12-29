@@ -1,13 +1,13 @@
 [package]
 name = "vortex"
-version = "0.1.0"
+version = "0.6.0"
 description = "VORTEX download manager"
 edition = "2024"
 rust-version = "1.94"
 
 [lib]
 name = "vortex_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -42,3 +42,13 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = false

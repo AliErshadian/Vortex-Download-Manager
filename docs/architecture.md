@@ -64,6 +64,12 @@ A background task in `DownloadManager` runs every second and whenever a transfer
 - **Speed limit.** All connections share one token bucket. Incoming data is admitted in small slices so the limit holds from the start.
 - **Traffic.** Every received byte is counted and saved per UTC day in `traffic_daily`. VORTEX does not upload, so upload traffic stays at zero.
 
+## Performance notes
+
+- The SHA-256 of a download is computed on a background thread while the file is being written, following the contiguous written prefix. This overlaps hashing with the transfer and the final disk sync.
+- Speed samples are merged into 10 ms buckets.
+- Release builds use thin LTO.
+
 ## Advanced features
 
 - **Batch and lists.** Several links can be added at once. The download list exports to JSON and imports from JSON or a text file with one link per line. Credentials are never exported.

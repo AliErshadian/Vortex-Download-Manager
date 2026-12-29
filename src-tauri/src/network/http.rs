@@ -26,6 +26,23 @@ pub struct RemoteMetadata {
     pub accept_ranges: bool,
 }
 
+/// Connection and inactivity timeouts.
+#[derive(Debug, Clone, Copy)]
+pub struct Timeouts {
+    pub connect: Duration,
+    /// Maximum time without receiving data before the connection is dropped.
+    pub read: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(15),
+            read: Duration::from_secs(30),
+        }
+    }
+}
+
 /// Shared HTTP client. Redirects are followed manually so every hop passes
 /// the redirect policy and credentials never cross origins.
 #[derive(Clone)]
@@ -47,6 +64,15 @@ impl HttpClient {
         proxy_password: Option<&Zeroizing<String>>,
         user_agent: &str,
     ) -> Result<Self> {
+        Self::with_options(proxy, proxy_password, user_agent, Timeouts::default())
+    }
+
+    pub fn with_options(
+        proxy: Option<&ProxyConfig>,
+        proxy_password: Option<&Zeroizing<String>>,
+        user_agent: &str,
+        timeouts: Timeouts,
+    ) -> Result<Self> {
         let agent = if user_agent.is_empty() {
             concat!("VORTEX/", env!("CARGO_PKG_VERSION"))
         } else {
@@ -55,8 +81,8 @@ impl HttpClient {
         let mut builder = Client::builder()
             .user_agent(agent)
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(30))
+            .connect_timeout(timeouts.connect)
+            .read_timeout(timeouts.read)
             .pool_max_idle_per_host(16)
             .tcp_keepalive(Duration::from_secs(60));
         if let Some(proxy) = proxy {
