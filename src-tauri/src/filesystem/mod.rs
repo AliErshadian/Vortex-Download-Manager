@@ -1,0 +1,6 @@
+//! Filesystem access confined to validated download directories.
+
+pub mod checksum;
+pub mod filename;
+pub mod paths;
+pub mod temp;

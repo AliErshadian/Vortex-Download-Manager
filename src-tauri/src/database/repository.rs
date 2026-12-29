@@ -1,0 +1,653 @@
+use std::collections::HashMap;
+
+use sqlx::{Sqlite, SqlitePool, Transaction};
+
+use super::models::*;
+use crate::utils::time::now_ms;
+use crate::utils::{Result, VortexError};
+
+/// All SQL lives here. Multi-step writes run inside a single transaction.
+#[derive(Clone)]
+pub struct Repository {
+    pool: SqlitePool,
+}
+
+impl Repository {
+    pub fn new(pool: SqlitePool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+
+    // ---- downloads -------------------------------------------------------
+
+    /// Inserts a queued download together with its segments, queue slot and
+    /// history entry.
+    pub async fn create_download(
+        &self,
+        new: &NewDownload,
+        segments: &[(i64, i64)],
+    ) -> Result<Download> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO downloads (id, url, filename, save_dir, status, total_bytes, content_type,
+                etag, last_modified, accept_ranges, sha256_expected, category_id, max_connections,
+                created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&new.id)
+        .bind(&new.url)
+        .bind(&new.filename)
+        .bind(&new.save_dir)
+        .bind(new.total_bytes)
+        .bind(&new.content_type)
+        .bind(&new.etag)
+        .bind(&new.last_modified)
+        .bind(new.accept_ranges)
+        .bind(&new.sha256_expected)
+        .bind(&new.category_id)
+        .bind(new.max_connections)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        for (index, (start, end)) in segments.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO download_segments (download_id, segment_index, start_byte, end_byte, updated_at)
+                 VALUES (?, ?, ?, ?, ?)",
+            )
+            .bind(&new.id)
+            .bind(index as i64)
+            .bind(start)
+            .bind(end)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        sqlx::query(
+            "INSERT INTO download_queue (download_id, position, enqueued_at)
+             VALUES (?, (SELECT COALESCE(MAX(position) + 1, 0) FROM download_queue), ?)",
+        )
+        .bind(&new.id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        insert_history(&mut tx, &new.id, &new.filename, "created", 0, None).await?;
+        tx.commit().await?;
+        self.get_download(&new.id).await
+    }
+
+    pub async fn get_download(&self, id: &str) -> Result<Download> {
+        sqlx::query_as::<_, Download>("SELECT * FROM downloads WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| VortexError::NotFound("download".into()))
+    }
+
+    pub async fn list_downloads(
+        &self,
+        filter: DownloadFilter,
+        limit: i64,
+    ) -> Result<Vec<Download>> {
+        let sql = match filter {
+            DownloadFilter::All => "SELECT * FROM downloads ORDER BY created_at DESC LIMIT ?",
+            DownloadFilter::Active => {
+                "SELECT * FROM downloads WHERE status IN ('connecting', 'downloading', 'paused')
+                 ORDER BY updated_at DESC LIMIT ?"
+            }
+            DownloadFilter::Queued => {
+                "SELECT d.* FROM downloads d LEFT JOIN download_queue q ON q.download_id = d.id
+                 WHERE d.status = 'queued'
+                 ORDER BY COALESCE(q.priority, 0) DESC, COALESCE(q.position, 0) ASC LIMIT ?"
+            }
+            DownloadFilter::Completed => {
+                "SELECT * FROM downloads WHERE status = 'completed'
+                 ORDER BY COALESCE(completed_at, updated_at) DESC LIMIT ?"
+            }
+            DownloadFilter::Failed => {
+                "SELECT * FROM downloads WHERE status = 'failed' ORDER BY updated_at DESC LIMIT ?"
+            }
+        };
+        Ok(sqlx::query_as::<_, Download>(sql)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    pub async fn counts(&self) -> Result<DownloadCounts> {
+        Ok(sqlx::query_as::<_, DownloadCounts>(
+            "SELECT COUNT(*) AS total,
+                COALESCE(SUM(status IN ('connecting', 'downloading')), 0) AS active,
+                COALESCE(SUM(status = 'queued'), 0) AS queued,
+                COALESCE(SUM(status = 'paused'), 0) AS paused,
+                COALESCE(SUM(status = 'completed'), 0) AS completed,
+                COALESCE(SUM(status = 'failed'), 0) AS failed,
+                COALESCE(SUM(status = 'cancelled'), 0) AS cancelled,
+                COALESCE(SUM(downloaded_bytes), 0) AS downloaded_bytes
+             FROM downloads",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Changes a download's status and records the transition atomically.
+    pub async fn set_status(
+        &self,
+        id: &str,
+        status: DownloadStatus,
+        event: &str,
+        detail: Option<&str>,
+    ) -> Result<Download> {
+        let mut tx = self.pool.begin().await?;
+        let current = sqlx::query_as::<_, Download>("SELECT * FROM downloads WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| VortexError::NotFound("download".into()))?;
+        if current.status == DownloadStatus::Completed {
+            return Err(VortexError::InvalidState(
+                "the download is already complete".into(),
+            ));
+        }
+        transition(&mut tx, &current, status, event, detail).await?;
+        tx.commit().await?;
+        self.get_download(id).await
+    }
+
+    /// Marks downloads interrupted by a crash or shutdown as paused.
+    pub async fn recover_interrupted(&self) -> Result<Vec<String>> {
+        let mut tx = self.pool.begin().await?;
+        let interrupted = sqlx::query_as::<_, Download>(
+            "SELECT * FROM downloads WHERE status IN ('connecting', 'downloading')",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for download in &interrupted {
+            transition(
+                &mut tx,
+                download,
+                DownloadStatus::Paused,
+                "interrupted",
+                Some("Interrupted when VORTEX closed"),
+            )
+            .await?;
+            sqlx::query(
+                "UPDATE download_segments SET status = 'pending', updated_at = ?
+                 WHERE download_id = ? AND status = 'active'",
+            )
+            .bind(now_ms())
+            .bind(&download.id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(interrupted.into_iter().map(|d| d.id).collect())
+    }
+
+    /// Persists segment offsets and the derived download total together.
+    pub async fn checkpoint_progress(&self, id: &str, offsets: &[(i64, i64)]) -> Result<()> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        for (index, bytes) in offsets {
+            let updated = sqlx::query(
+                "UPDATE download_segments SET downloaded_bytes = ?, updated_at = ?
+                 WHERE download_id = ? AND segment_index = ? AND ? <= end_byte - start_byte + 1",
+            )
+            .bind(bytes)
+            .bind(now)
+            .bind(id)
+            .bind(index)
+            .bind(bytes)
+            .execute(&mut *tx)
+            .await?;
+            if updated.rows_affected() != 1 {
+                return Err(VortexError::InvalidInput(format!(
+                    "invalid offset for segment {index}"
+                )));
+            }
+        }
+        sqlx::query(
+            "UPDATE downloads SET downloaded_bytes =
+                (SELECT COALESCE(SUM(downloaded_bytes), 0) FROM download_segments WHERE download_id = ?),
+                updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(id)
+        .bind(now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn segments(&self, id: &str) -> Result<Vec<DownloadSegment>> {
+        Ok(sqlx::query_as::<_, DownloadSegment>(
+            "SELECT * FROM download_segments WHERE download_id = ? ORDER BY segment_index",
+        )
+        .bind(id)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn queue(&self) -> Result<Vec<QueueEntry>> {
+        Ok(sqlx::query_as::<_, QueueEntry>(
+            "SELECT * FROM download_queue ORDER BY priority DESC, position ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    /// Bytes transferred per UTC day since `since`, from history checkpoints.
+    pub async fn daily_bytes(&self, since: i64) -> Result<Vec<(i64, i64)>> {
+        Ok(sqlx::query_as::<_, (i64, i64)>(
+            "SELECT (created_at / 86400000) * 86400000 AS day, SUM(bytes)
+             FROM download_history
+             WHERE created_at >= ? AND bytes > 0
+             GROUP BY day ORDER BY day",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    pub async fn history(&self, limit: i64) -> Result<Vec<HistoryEntry>> {
+        Ok(sqlx::query_as::<_, HistoryEntry>(
+            "SELECT * FROM download_history ORDER BY created_at DESC, id DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    // ---- categories ------------------------------------------------------
+
+    pub async fn categories(&self) -> Result<Vec<Category>> {
+        sqlx::query_as::<_, CategoryRow>(
+            "SELECT c.*, COUNT(d.id) AS download_count, COALESCE(SUM(d.downloaded_bytes), 0) AS total_bytes
+             FROM download_categories c LEFT JOIN downloads d ON d.category_id = c.id
+             GROUP BY c.id ORDER BY c.is_builtin DESC, c.created_at, c.name",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(Category::try_from)
+        .collect()
+    }
+
+    pub async fn create_category(
+        &self,
+        name: &str,
+        extensions: &[String],
+        color: &str,
+    ) -> Result<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let result = sqlx::query(
+            "INSERT INTO download_categories (id, name, extensions, color, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(name)
+        .bind(serde_json::to_string(extensions)?)
+        .bind(color)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await;
+        match result {
+            Ok(_) => Ok(id),
+            Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Err(
+                VortexError::InvalidInput("a category with that name already exists".into()),
+            ),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub async fn delete_category(&self, id: &str) -> Result<()> {
+        let builtin: Option<bool> =
+            sqlx::query_scalar("SELECT is_builtin FROM download_categories WHERE id = ?")
+                .bind(id)
+                .fetch_optional(&self.pool)
+                .await?;
+        match builtin {
+            None => Err(VortexError::NotFound("category".into())),
+            Some(true) => Err(VortexError::InvalidState(
+                "built-in categories cannot be deleted".into(),
+            )),
+            Some(false) => {
+                sqlx::query("DELETE FROM download_categories WHERE id = ?")
+                    .bind(id)
+                    .execute(&self.pool)
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    // ---- schedules -------------------------------------------------------
+
+    pub async fn create_schedule(
+        &self,
+        download_id: &str,
+        start_at: i64,
+        stop_at: Option<i64>,
+        recurrence: Recurrence,
+    ) -> Result<String> {
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO scheduled_downloads (id, download_id, start_at, stop_at, recurrence, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(download_id)
+        .bind(start_at)
+        .bind(stop_at)
+        .bind(recurrence)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(id)
+    }
+
+    pub async fn schedules(&self) -> Result<Vec<ScheduledDownload>> {
+        Ok(sqlx::query_as::<_, ScheduledDownload>(
+            "SELECT s.*, d.filename FROM scheduled_downloads s
+             JOIN downloads d ON d.id = s.download_id ORDER BY s.start_at",
+        )
+        .fetch_all(&self.pool)
+        .await?)
+    }
+
+    // ---- settings --------------------------------------------------------
+
+    /// Non-secret settings only.
+    pub async fn settings(&self) -> Result<HashMap<String, String>> {
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT key, value FROM application_settings WHERE is_secret = 0",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().collect())
+    }
+
+    pub async fn save_settings(&self, values: &[(&str, String)]) -> Result<()> {
+        let now = now_ms();
+        let mut tx = self.pool.begin().await?;
+        for (key, value) in values {
+            upsert_setting(&mut tx, key, value, false, now).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn secret(&self, key: &str) -> Result<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT value FROM application_settings WHERE key = ? AND is_secret = 1",
+        )
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    pub async fn has_secrets(&self) -> Result<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM application_settings WHERE is_secret = 1)",
+        )
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    pub async fn save_secret(&self, key: &str, sealed: Option<&str>) -> Result<()> {
+        let mut tx = self.pool.begin().await?;
+        match sealed {
+            Some(value) => upsert_setting(&mut tx, key, value, true, now_ms()).await?,
+            None => {
+                sqlx::query("DELETE FROM application_settings WHERE key = ? AND is_secret = 1")
+                    .bind(key)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+async fn upsert_setting(
+    tx: &mut Transaction<'_, Sqlite>,
+    key: &str,
+    value: &str,
+    secret: bool,
+    now: i64,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO application_settings (key, value, is_secret, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, is_secret = excluded.is_secret,
+            updated_at = excluded.updated_at",
+    )
+    .bind(key)
+    .bind(value)
+    .bind(secret)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn insert_history(
+    tx: &mut Transaction<'_, Sqlite>,
+    id: &str,
+    filename: &str,
+    event: &str,
+    bytes: i64,
+    detail: Option<&str>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO download_history (download_id, filename, event, bytes, detail, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(id)
+    .bind(filename)
+    .bind(event)
+    .bind(bytes)
+    .bind(detail)
+    .bind(now_ms())
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+async fn transition(
+    tx: &mut Transaction<'_, Sqlite>,
+    current: &Download,
+    status: DownloadStatus,
+    event: &str,
+    detail: Option<&str>,
+) -> Result<()> {
+    let now = now_ms();
+    let error = (status == DownloadStatus::Failed)
+        .then_some(detail)
+        .flatten();
+    sqlx::query(
+        "UPDATE downloads SET status = ?, updated_at = ?, error_message = ?,
+            started_at = CASE WHEN ? = 'downloading' THEN COALESCE(started_at, ?) ELSE started_at END,
+            completed_at = CASE WHEN ? = 'completed' THEN ? ELSE completed_at END
+         WHERE id = ?",
+    )
+    .bind(status)
+    .bind(now)
+    .bind(error)
+    .bind(status)
+    .bind(now)
+    .bind(status)
+    .bind(now)
+    .bind(&current.id)
+    .execute(&mut **tx)
+    .await?;
+
+    if status.is_terminal() {
+        sqlx::query("DELETE FROM download_queue WHERE download_id = ?")
+            .bind(&current.id)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    // Attribute only bytes not yet recorded by an earlier transition.
+    let recorded: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(bytes), 0) FROM download_history WHERE download_id = ?",
+    )
+    .bind(&current.id)
+    .fetch_one(&mut **tx)
+    .await?;
+    let delta = (current.downloaded_bytes - recorded).max(0);
+    insert_history(tx, &current.id, &current.filename, event, delta, detail).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn repo() -> Repository {
+        Repository::new(crate::database::connect_in_memory().await.unwrap())
+    }
+
+    fn sample(id: &str) -> NewDownload {
+        NewDownload {
+            id: id.into(),
+            url: "https://example.com/file.bin".into(),
+            filename: "file.bin".into(),
+            save_dir: "/tmp".into(),
+            total_bytes: Some(100),
+            content_type: None,
+            etag: None,
+            last_modified: None,
+            accept_ranges: true,
+            sha256_expected: None,
+            category_id: Some("archives".into()),
+            max_connections: 2,
+        }
+    }
+
+    #[tokio::test]
+    async fn fresh_database_has_no_downloads() {
+        let repo = repo().await;
+        let counts = repo.counts().await.unwrap();
+        assert_eq!(counts.total, 0);
+        assert_eq!(counts.downloaded_bytes, 0);
+        assert_eq!(repo.categories().await.unwrap().len(), 6);
+        assert!(repo.history(10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn create_is_atomic() {
+        let repo = repo().await;
+        // The second segment violates a CHECK constraint, rolling everything back.
+        assert!(
+            repo.create_download(&sample("a"), &[(0, 49), (50, 10)])
+                .await
+                .is_err()
+        );
+        assert_eq!(repo.counts().await.unwrap().total, 0);
+        assert!(repo.queue().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn progress_recovery_and_completion() {
+        let repo = repo().await;
+        repo.create_download(&sample("a"), &[(0, 49), (50, 99)])
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.list_downloads(DownloadFilter::Queued, 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        repo.set_status("a", DownloadStatus::Downloading, "started", None)
+            .await
+            .unwrap();
+        repo.checkpoint_progress("a", &[(0, 50), (1, 10)])
+            .await
+            .unwrap();
+        assert!(
+            repo.checkpoint_progress("a", &[(0, 0), (1, 51)])
+                .await
+                .is_err()
+        );
+        assert_eq!(repo.segments("a").await.unwrap()[0].downloaded_bytes, 50);
+
+        assert_eq!(
+            repo.recover_interrupted().await.unwrap(),
+            vec!["a".to_string()]
+        );
+        let d = repo.get_download("a").await.unwrap();
+        assert_eq!(d.status, DownloadStatus::Paused);
+        assert_eq!(d.downloaded_bytes, 60);
+
+        repo.checkpoint_progress("a", &[(1, 50)]).await.unwrap();
+        let d = repo
+            .set_status("a", DownloadStatus::Completed, "completed", None)
+            .await
+            .unwrap();
+        assert!(d.completed_at.is_some());
+        assert!(repo.queue().await.unwrap().is_empty());
+        let daily = repo.daily_bytes(0).await.unwrap();
+        assert_eq!(daily.iter().map(|d| d.1).sum::<i64>(), 100);
+        assert!(
+            repo.set_status("a", DownloadStatus::Cancelled, "cancelled", None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn categories_settings_and_schedules() {
+        let repo = repo().await;
+        let id = repo
+            .create_category("Books", &["mobi".into()], "#ffffff")
+            .await
+            .unwrap();
+        assert!(repo.create_category("books", &[], "#ffffff").await.is_err());
+        assert!(repo.delete_category("video").await.is_err());
+        repo.delete_category(&id).await.unwrap();
+
+        repo.save_settings(&[("k", "v".into())]).await.unwrap();
+        repo.save_secret("s", Some("sealed")).await.unwrap();
+        let settings = repo.settings().await.unwrap();
+        assert_eq!(settings.get("k").map(String::as_str), Some("v"));
+        assert!(!settings.contains_key("s"));
+        assert!(repo.has_secrets().await.unwrap());
+        repo.save_secret("s", None).await.unwrap();
+        assert!(!repo.has_secrets().await.unwrap());
+
+        repo.create_download(&sample("b"), &[]).await.unwrap();
+        repo.create_schedule("b", 1000, Some(2000), Recurrence::Daily)
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.schedules().await.unwrap()[0].recurrence,
+            Recurrence::Daily
+        );
+    }
+
+    #[tokio::test]
+    async fn persists_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vortex.db");
+        let repo = Repository::new(crate::database::connect(&path).await.unwrap());
+        repo.save_settings(&[("k", "v".into())]).await.unwrap();
+        repo.close().await;
+        let repo = Repository::new(crate::database::connect(&path).await.unwrap());
+        assert_eq!(
+            repo.settings().await.unwrap().get("k").map(String::as_str),
+            Some("v")
+        );
+    }
+}

@@ -1,0 +1,75 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type {
+  AppInfo,
+  AppSettings,
+  Category,
+  ChangeScope,
+  DashboardSnapshot,
+  DownloadFilter,
+  DownloadView,
+  NewCategory,
+  ScheduleView,
+  SettingsView,
+  Telemetry,
+  TransferPlan,
+} from "@/types";
+
+export class BackendError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+function toError(err: unknown): BackendError {
+  if (err && typeof err === "object" && "message" in err) {
+    const e = err as { code?: string; message: string };
+    return new BackendError(e.code ?? "internal", e.message);
+  }
+  return new BackendError("internal", String(err));
+}
+
+export function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : toError(err).message;
+}
+
+export const backendAvailable = (): boolean => isTauri();
+
+async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  if (!backendAvailable()) {
+    throw new BackendError("unavailable", "The VORTEX backend is only available in the desktop app.");
+  }
+  try {
+    return await invoke<T>(command, args);
+  } catch (err) {
+    throw toError(err);
+  }
+}
+
+export const api = {
+  dashboard: () => call<DashboardSnapshot>("get_dashboard"),
+  downloads: (filter: DownloadFilter) => call<DownloadView[]>("list_downloads", { filter }),
+  inspectUrl: (url: string) => call<TransferPlan>("inspect_url", { url }),
+  cancelDownload: (id: string) => call<DownloadView>("cancel_download", { id }),
+  openFile: (id: string) => call<void>("open_download_file", { id }),
+  openFolder: (id: string) => call<void>("open_download_folder", { id }),
+  schedules: () => call<ScheduleView[]>("list_schedules"),
+  categories: () => call<Category[]>("list_categories"),
+  createCategory: (category: NewCategory) => call<Category[]>("create_category", { category }),
+  deleteCategory: (id: string) => call<Category[]>("delete_category", { id }),
+  settings: () => call<SettingsView>("get_settings"),
+  updateSettings: (settings: AppSettings) => call<SettingsView>("update_settings", { settings }),
+  setProxyPassword: (password: string | null) => call<SettingsView>("set_proxy_password", { password }),
+  appInfo: () => call<AppInfo>("get_app_info"),
+};
+
+export function onTelemetry(handler: (t: Telemetry) => void): Promise<UnlistenFn> {
+  return listen<Telemetry>("vortex://telemetry", (e) => handler(e.payload));
+}
+
+export function onStateChanged(handler: (scope: ChangeScope) => void): Promise<UnlistenFn> {
+  return listen<{ scope: ChangeScope }>("vortex://state-changed", (e) => handler(e.payload.scope));
+}

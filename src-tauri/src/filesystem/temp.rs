@@ -1,0 +1,75 @@
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+
+use crate::filesystem::paths::resolve_in_dir;
+use crate::utils::{Result, VortexError};
+
+pub const TEMP_SUFFIX: &str = ".vortex-part";
+
+/// Temporary files live beside their destination so finalising is an atomic
+/// rename on the same filesystem.
+pub fn temp_path(root: &Path, download_id: &str) -> Result<PathBuf> {
+    if download_id.is_empty()
+        || !download_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err(VortexError::UnsafePath("invalid download id".into()));
+    }
+    resolve_in_dir(root, &format!(".{download_id}{TEMP_SUFFIX}"))
+}
+
+/// Creates a new temporary file, failing if one already exists.
+pub fn create_temp_file(root: &Path, download_id: &str) -> Result<(PathBuf, File)> {
+    let path = temp_path(root, download_id)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path)?;
+    Ok((path, file))
+}
+
+/// Removes a download's temporary file if present.
+pub fn remove_temp_file(root: &Path, download_id: &str) -> Result<bool> {
+    let path = temp_path(root, download_id)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Moves a finished temporary file to its destination without overwriting.
+pub fn finalize_temp_file(root: &Path, download_id: &str, filename: &str) -> Result<PathBuf> {
+    let source = temp_path(root, download_id)?;
+    let target = resolve_in_dir(root, filename)?;
+    if target.symlink_metadata().is_ok() {
+        return Err(VortexError::InvalidState(
+            "destination already exists".into(),
+        ));
+    }
+    std::fs::rename(&source, &target)?;
+    Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_file_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, file) = create_temp_file(dir.path(), "abc-1").unwrap();
+        drop(file);
+        assert!(path.exists());
+        assert!(create_temp_file(dir.path(), "abc-1").is_err());
+        let done = finalize_temp_file(dir.path(), "abc-1", "a.bin").unwrap();
+        assert!(done.exists() && !path.exists());
+        assert!(!remove_temp_file(dir.path(), "abc-1").unwrap());
+        assert!(temp_path(dir.path(), "../x").is_err());
+    }
+}
