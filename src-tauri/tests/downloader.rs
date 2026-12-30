@@ -1368,10 +1368,16 @@ async fn detects_file_type_and_uses_category_folder() {
     );
     let plan = f.manager.inspect_url(&url2).await.unwrap();
     assert_eq!(plan.filename, "other.pdf");
-    assert_eq!(PathBuf::from(&plan.save_dir), docs.canonicalize().unwrap());
+    assert_eq!(
+        plan.save_dir,
+        vortex_lib::config::settings::clean_dir(&docs.to_string_lossy()).unwrap()
+    );
     f.configure(|s| s.category_folders = false).await;
     let plan = f.manager.inspect_url(&url2).await.unwrap();
-    assert_eq!(PathBuf::from(&plan.save_dir), f.downloads());
+    assert_eq!(
+        plan.save_dir,
+        vortex_lib::config::settings::clean_dir(&f.downloads().to_string_lossy()).unwrap()
+    );
 }
 
 #[tokio::test]
@@ -1448,6 +1454,12 @@ async fn notifications_and_auto_resume_settings() {
     let mut f = Fixture::new().await;
     let id = f.add(&server.add("/n1.bin", Resource::new(10))).await;
     f.wait_for(&id, DownloadStatus::Completed).await;
+    for _ in 0..50 {
+        if f.events.notifications.lock().unwrap().as_slice() == ["Download complete"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
         f.events.notifications.lock().unwrap().as_slice(),
         ["Download complete"]

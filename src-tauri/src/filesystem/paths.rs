@@ -41,7 +41,21 @@ pub fn validate_download_dir(dir: &Path) -> Result<PathBuf> {
             "downloads cannot be saved to a system folder".into(),
         ));
     }
-    Ok(canonical)
+    Ok(readable_canonical(canonical))
+}
+
+/// Drops the Windows verbatim prefix so stored download folders stay readable.
+fn readable_canonical(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\")
+            && rest.as_bytes().get(1) == Some(&b':')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
 }
 
 #[cfg(unix)]
@@ -166,5 +180,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.zip"), b"x").unwrap();
         assert_eq!(unique_filename(dir.path(), "a.zip").unwrap(), "a (1).zip");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn validated_windows_dir_has_no_verbatim_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let validated = validate_download_dir(dir.path()).unwrap();
+        assert!(
+            !validated.to_string_lossy().starts_with(r"\\?\"),
+            "{}",
+            validated.display()
+        );
     }
 }

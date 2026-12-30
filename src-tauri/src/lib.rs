@@ -9,6 +9,7 @@ pub mod events;
 pub mod filesystem;
 pub mod network;
 pub mod security;
+pub mod tray;
 pub mod utils;
 
 use std::sync::Arc;
@@ -57,6 +58,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             manager.tick();
         }
     });
+    tray::setup(app)?;
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "VORTEX started");
     Ok(())
 }
@@ -73,6 +75,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(setup)
+        .on_window_event(tray::on_window_event)
         .invoke_handler(commands::handler())
         .build(tauri::generate_context!());
     let app = match app {
@@ -82,11 +85,21 @@ pub fn run() {
             std::process::exit(1);
         }
     };
-    app.run(|handle, event| {
-        if let RunEvent::Exit = event
-            && let Some(manager) = handle.try_state::<Arc<DownloadManager>>()
-        {
-            tauri::async_runtime::block_on(manager.shutdown());
+    app.run(|handle, event| match event {
+        RunEvent::ExitRequested { api, code, .. } => {
+            let quitting = handle
+                .try_state::<tray::TrayState>()
+                .is_some_and(|state| state.is_quitting());
+            // Closing the window hides to the tray. Only tray Exit ends the process.
+            if code.is_none() && !quitting {
+                api.prevent_exit();
+            }
         }
+        RunEvent::Exit => {
+            if let Some(manager) = handle.try_state::<Arc<DownloadManager>>() {
+                tauri::async_runtime::block_on(manager.shutdown());
+            }
+        }
+        _ => {}
     });
 }
