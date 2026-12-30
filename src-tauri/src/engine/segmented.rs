@@ -25,8 +25,10 @@ use crate::network::headers::validate_range_response;
 use crate::network::http::{RemoteMetadata, metadata_from, network_error};
 use crate::utils::{Result, VortexError};
 
-const BUFFER: usize = 256 * 1024;
+const BUFFER: usize = 1024 * 1024;
 const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+const SEGMENT_RETRIES: u32 = 8;
+const RANGE_STALL: Duration = Duration::from_secs(8);
 
 /// Whether a resource is a candidate for segmentation.
 pub fn can_segment(remote: &RemoteMetadata, connections: u32) -> bool {
@@ -82,6 +84,8 @@ struct Shared {
     live: Arc<LiveProgress>,
     workers: Mutex<u32>,
     hash: Mutex<Option<StreamingHash>>,
+    /// New range requests wait until this instant after a 429 or 503.
+    limit_until: Mutex<Instant>,
 }
 
 impl Shared {
@@ -114,6 +118,40 @@ impl Shared {
             self.remote.last_modified.as_deref(),
         )
     }
+
+    fn note_limit(&self, wait: Duration) {
+        let until = Instant::now() + wait;
+        let mut slot = self.limit_until.lock().unwrap_or_else(|e| e.into_inner());
+        if until > *slot {
+            *slot = until;
+        }
+    }
+
+    async fn wait_for_limit(&self, halt: &mut watch::Receiver<bool>) -> Result<()> {
+        loop {
+            let until = *self.limit_until.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
+            if now >= until {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(until - now) => {}
+                _ = halted(halt) => {
+                    return Err(VortexError::Network("the download was stopped".into()));
+                }
+            }
+        }
+    }
+}
+
+fn retry_after(response: &Response) -> Duration {
+    response
+        .headers()
+        .get(header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .map(|secs| Duration::from_secs(secs.clamp(1, 10)))
+        .unwrap_or(Duration::from_secs(1))
 }
 
 /// Runs a segmented transfer. `resume` carries a restored layout and its file.
@@ -248,6 +286,7 @@ pub async fn run_segmented(
         live: live.clone(),
         workers: Mutex::new(0),
         hash: Mutex::new(Some(StreamingHash::start(temp.clone()))),
+        limit_until: Mutex::new(Instant::now()),
     });
 
     let (halt_tx, halt_rx) = watch::channel(false);
@@ -436,29 +475,87 @@ async fn fetch_segment(
     shared: &Shared,
     halt: &mut watch::Receiver<bool>,
     seg: Segment,
+    mut opened: Option<(Response, ConnectionGuard)>,
+) -> Result<SegmentEnd> {
+    let mut attempt = 0u32;
+    loop {
+        if *halt.borrow() && opened.is_none() {
+            return Ok(SegmentEnd::Halted);
+        }
+        // Another worker may have split this segment while we were retrying.
+        let (start, end) = {
+            let layout = shared.layout();
+            match layout.get(seg.id) {
+                Some(live) if !live.is_done() => (live.pos, live.end - 1),
+                _ => return Ok(SegmentEnd::Finished),
+            }
+        };
+        match fetch_once(shared, halt, seg.id, start, end, opened.take()).await {
+            Ok(end) => return Ok(end),
+            Err(err)
+                if attempt < SEGMENT_RETRIES
+                    && super::retry::RetryPolicy::is_retryable(&err)
+                    && !*halt.borrow() =>
+            {
+                attempt += 1;
+                tracing::debug!(
+                    id = %shared.id,
+                    attempt,
+                    error = %err,
+                    "retrying a segment"
+                );
+                if shared.wait_for_limit(halt).await.is_err() {
+                    return Ok(SegmentEnd::Halted);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+async fn fetch_once(
+    shared: &Shared,
+    halt: &mut watch::Receiver<bool>,
+    seg_id: u32,
+    start: u64,
+    end: u64,
     opened: Option<(Response, ConnectionGuard)>,
 ) -> Result<SegmentEnd> {
-    let start = seg.pos;
-    let end = seg.end - 1;
     let (mut response, _slot) = match opened {
         Some(pair) => pair,
         None => {
+            if shared.wait_for_limit(halt).await.is_err() {
+                return Ok(SegmentEnd::Halted);
+            }
             let slot = tokio::select! {
                 slot = shared.ctx.connections.acquire(&shared.id) => slot?,
                 _ = halted(halt) => return Ok(SegmentEnd::Halted),
             };
             let headers = range_headers(&shared.ctx.headers, start, end, &shared.validator)?;
             let response = tokio::select! {
-                r = shared.ctx.http.send(Method::GET, &shared.url, &headers) => r?,
+                r = tokio::time::timeout(
+                    RANGE_STALL,
+                    shared.ctx.http.send(Method::GET, &shared.url, &headers),
+                ) => match r {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        return Err(VortexError::Network(
+                            "the connection stalled before the segment started".into(),
+                        ));
+                    }
+                },
                 _ = halted(halt) => return Ok(SegmentEnd::Halted),
             };
             match response.status() {
                 StatusCode::PARTIAL_CONTENT => shared.check(&response, start, end)?,
-                StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
-                    if shared.try_retire() =>
-                {
-                    tracing::debug!(id = %shared.id, "server limited connections; retiring a worker");
-                    return Ok(SegmentEnd::Retire);
+                status @ (StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE) => {
+                    let wait = retry_after(&response);
+                    shared.note_limit(wait);
+                    if shared.try_retire() {
+                        tracing::debug!(id = %shared.id, "server limited connections; retiring a worker");
+                        return Ok(SegmentEnd::Retire);
+                    }
+                    return Err(VortexError::HttpStatus(status.as_u16()));
                 }
                 StatusCode::OK => {
                     return Err(VortexError::InvalidRange(
@@ -471,18 +568,18 @@ async fn fetch_segment(
         }
     };
 
-    let mut writer = SegmentWriter::new(shared, seg.id, start);
+    let mut writer = SegmentWriter::new(shared, seg_id, start);
     let mut received = 0u64;
     let expected = end - start + 1;
     let outcome = 'outer: loop {
         let chunk = tokio::select! {
             biased;
             _ = halted(halt) => break Ok(SegmentEnd::Halted),
-            chunk = response.chunk() => chunk,
+            chunk = tokio::time::timeout(RANGE_STALL, response.chunk()) => chunk,
         };
         let chunk = match chunk {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => {
+            Ok(Ok(Some(chunk))) => chunk,
+            Ok(Ok(None)) => {
                 break if received == expected {
                     Ok(SegmentEnd::Finished)
                 } else {
@@ -491,7 +588,12 @@ async fn fetch_segment(
                     ))
                 };
             }
-            Err(err) => break Err(network_error(err)),
+            Ok(Err(err)) => break Err(network_error(err)),
+            Err(_) => {
+                break Err(VortexError::Network(
+                    "the connection stalled before the segment finished".into(),
+                ));
+            }
         };
         received += chunk.len() as u64;
         if received > expected {
@@ -508,9 +610,9 @@ async fn fetch_segment(
             }
             let (accepted, done) = {
                 let mut layout = shared.layout();
-                let n = layout.advance(seg.id, slice as u64);
+                let n = layout.advance(seg_id, slice as u64);
                 shared.live.set_downloaded(layout.downloaded());
-                (n, layout.get(seg.id).is_none_or(|s| s.is_done()))
+                (n, layout.get(seg_id).is_none_or(|s| s.is_done()))
             };
             writer.push(&rest[..accepted as usize]).await?;
             shared.ctx.speed.record(&shared.id, accepted);

@@ -29,6 +29,8 @@ pub struct Resource {
     pub content_type: String,
     /// Answer this many upcoming GET requests with 503.
     pub fail_gets: usize,
+    /// Answer this many upcoming GET requests with 429.
+    pub fail_429: usize,
     /// Serve ranges without sending Accept-Ranges.
     pub hide_accept_ranges: bool,
     /// Ignore Range headers even though ranges are advertised.
@@ -58,6 +60,7 @@ impl Resource {
             require_auth: None,
             content_type: "application/octet-stream".into(),
             fail_gets: 0,
+            fail_429: 0,
             hide_accept_ranges: false,
             ignore_ranges: false,
             range_etag: None,
@@ -208,6 +211,17 @@ async fn handle(mut socket: TcpStream, state: Arc<Mutex<State>>) -> std::io::Res
         }
         socket
             .write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await?;
+        return Ok(());
+    }
+    if method == "GET" && res.fail_429 > 0 {
+        if let Some(r) = state.lock().unwrap().resources.get_mut(&path) {
+            r.fail_429 = r.fail_429.saturating_sub(1);
+        }
+        socket
+            .write_all(
+                b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await?;
         return Ok(());
     }

@@ -40,7 +40,9 @@ A download is split across connections (`engine/segmented.rs`) only when all of 
 Otherwise the download uses a single connection.
 
 - Each connection claims a segment. A connection that finishes early takes over half of the largest remaining segment.
-- If the server answers 429 or 503 to an extra connection, that connection steps aside and the others finish the work.
+- Transfers use HTTP/1.1 so each range is a separate TCP connection. HTTP/2 would multiplex those ranges onto one connection.
+- If the server answers 429 or 503 to an extra connection, that connection steps aside and the others finish the work. If the last remaining connection is rate-limited, that range is retried instead of failing the download. New range requests wait for `Retry-After`, or one second when the header is missing.
+- A dropped or stalled range connection is retried from the last flushed offset without discarding the other connections' progress.
 - Every range response must be `206` with exactly the requested `Content-Range`, the expected total size, a matching `Content-Length` and the same validator.
 - Segments are written at their final offsets in a preallocated temporary file. Before the file is moved into place, VORTEX checks that the segments cover the whole file without gaps or overlaps and that all of them are complete.
 
@@ -67,8 +69,10 @@ A background task in `DownloadManager` runs every second and whenever a transfer
 ## Performance notes
 
 - The SHA-256 of a download is computed on a background thread while the file is being written, following the contiguous written prefix. This overlaps hashing with the transfer and the final disk sync.
+- Segment and stream writes are buffered in 1 MiB blocks.
 - Speed samples are merged into 10 ms buckets.
 - Release builds use thin LTO.
+- Extra connections help when the server or path limits each connection. They do not raise throughput when a single connection already fills the link.
 
 ## Advanced features
 

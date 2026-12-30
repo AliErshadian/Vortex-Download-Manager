@@ -105,7 +105,7 @@ pub fn categorize<'c>(filename: &str, categories: &'c [Category]) -> Option<&'c 
         .or_else(|| categories.iter().find(matches))
 }
 
-const WRITE_BUFFER: usize = 256 * 1024;
+const WRITE_BUFFER: usize = 1024 * 1024;
 pub const CHECKPOINT_INTERVAL: Duration = Duration::from_secs(1);
 const UNKNOWN: u64 = u64::MAX;
 

@@ -804,6 +804,22 @@ async fn adapts_to_server_connection_limits() {
 }
 
 #[tokio::test]
+async fn retries_when_the_last_connection_is_rate_limited() {
+    let server = TestServer::start().await;
+    let res = Resource {
+        fail_429: 2,
+        chunk_delay: Duration::from_millis(1),
+        ..Resource::new(4 * MIB)
+    };
+    let body = res.body.clone();
+    let url = server.add("/429.bin", res);
+    let f = Fixture::new().await;
+    let id = add_with(&f, &url, 4).await;
+    f.wait_for(&id, DownloadStatus::Completed).await;
+    assert_eq!(std::fs::read(f.downloads().join("429.bin")).unwrap(), *body);
+}
+
+#[tokio::test]
 async fn cancels_segmented_download() {
     let server = TestServer::start().await;
     let url = server.add("/sc.bin", slow(8 * MIB));
