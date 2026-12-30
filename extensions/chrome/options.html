@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>VORTEX extension settings</title>
+    <link rel="stylesheet" href="ui.css" />
+    <style>
+      body { max-width: 560px; margin: 0 auto; padding: 28px 20px; }
+    </style>
+  </head>
+  <body>
+    <div class="brand">
+      <img src="icons/icon48.png" alt="" />
+      <div>
+        <h1>VORTEX extension</h1>
+        <p>Pair with the desktop app on this computer. The extension never talks to a remote server.</p>
+      </div>
+    </div>
+
+    <div class="card">
+      <label class="field" for="port">Local port</label>
+      <input id="port" type="number" min="1024" max="65535" />
+      <label class="field" for="token">Pairing token</label>
+      <input id="token" type="password" autocomplete="off" spellcheck="false" />
+      <p class="hint">Copy the token from VORTEX Settings → Browser integration. Keep “Accept browser downloads automatically” off so every file waits for your confirmation.</p>
+      <div class="row">
+        <button id="save" type="button">Save</button>
+        <button id="test" class="secondary" type="button">Test connection</button>
+      </div>
+      <p id="msg" class="msg"></p>
+    </div>
+
+    <div class="card">
+      <label class="toggle">
+        <span>Send new browser downloads to VORTEX<small class="hint"><br />Only files the browser starts downloading. Pages you visit are not recorded.</small></span>
+        <input id="intercept" type="checkbox" />
+      </label>
+      <label class="toggle">
+        <span>Include cookies for that download URL<small class="hint"><br />Used only for the file being downloaded, then stored encrypted by VORTEX. Passwords are never collected.</small></span>
+        <input id="sendCookies" type="checkbox" />
+      </label>
+      <div class="row">
+        <button id="grant-cookies" class="secondary" type="button">Allow cookie access for download sites</button>
+      </div>
+      <p class="hint">Cookie access is optional. Without it, VORTEX still receives the link, and sites that need a login may fail until you enter credentials in VORTEX.</p>
+    </div>
+
+    <div class="card">
+      <p>VORTEX does not bypass logins, paywalls or DRM. Streaming playlists and protected media stay in the browser. Right-click a file link and choose <strong>Download with VORTEX</strong> to send a single link.</p>
+    </div>
+
+    <script src="policy.js"></script>
+    <script src="api.js"></script>
+    <script src="options.js"></script>
+  </body>
+</html>

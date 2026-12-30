@@ -44,4 +44,4 @@ Only `url` is required. Unknown fields are rejected.
 
 ## Extension outline
 
-An extension would request `downloads`, `cookies` and host permission for `http://127.0.0.1/*`, store the pairing token and port in its options page, and forward intercepted downloads with `fetch` from its background script.
+The Chrome, Firefox and Edge extensions live in `extensions/`. Install steps are in [browser-extensions.md](browser-extensions.md). Each extension requests `downloads`, `cookies` and host permission for the local API, stores the pairing token and port in its options page, and forwards eligible downloads with `POST` from its background script so the browser includes the extension `Origin`.
