@@ -9,6 +9,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:extensions": "node --test extensions/test/policy.test.mjs",
+    "pack:extensions": "node extensions/pack.mjs",
     "tauri": "tauri",
     "build:linux": "tauri build --bundles deb,appimage",
     "build:windows": "tauri build --bundles nsis",

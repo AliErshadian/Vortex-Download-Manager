@@ -52,6 +52,9 @@ export function BrowserSettings({ enabled, port, autoAccept, saved, onEnabled, o
               "Save changes to start listening."
             )}
           </p>
+          <p className="text-xs text-faint">
+            Load the unpacked extension from the repository’s extensions folder, then paste the pairing token. Leave automatic acceptance off so each browser download waits for your confirmation. Install steps are in docs/browser-extensions.md.
+          </p>
           <label className="block max-w-48 space-y-1.5">
             <span className="label">Local port</span>
             <input className="input tabular" type="number" min={1024} max={65535} value={port || ""} onChange={(e) => onPort(Number(e.target.value))} />

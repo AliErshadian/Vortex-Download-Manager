@@ -29,7 +29,7 @@ cargo test                    # Rust tests
 cargo clippy --all-targets
 ```
 
-See [docs/architecture.md](docs/architecture.md) for the design and [docs/browser-integration.md](docs/browser-integration.md) for the extension API.
+See [docs/architecture.md](docs/architecture.md) for the design, [docs/browser-integration.md](docs/browser-integration.md) for the extension API, and [docs/browser-extensions.md](docs/browser-extensions.md) to install the Chrome, Firefox and Edge extensions.
 
 For manual testing, `cargo run --example test_server` in `src-tauri` serves a few throttled files on `127.0.0.1:8765`.
 
