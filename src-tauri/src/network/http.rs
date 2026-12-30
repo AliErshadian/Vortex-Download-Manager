@@ -83,8 +83,12 @@ impl HttpClient {
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(timeouts.connect)
             .read_timeout(timeouts.read)
-            .pool_max_idle_per_host(16)
-            .tcp_keepalive(Duration::from_secs(60));
+            .pool_max_idle_per_host(32)
+            .tcp_keepalive(Duration::from_secs(60))
+            .tcp_nodelay(true)
+            // One TCP connection per range. HTTP/2 would multiplex ranges onto a
+            // single connection, and this client then reads the body in 8 KiB chunks.
+            .http1_only();
         if let Some(proxy) = proxy {
             builder = builder.proxy(proxy.to_reqwest(proxy_password)?);
         }
